@@ -137,6 +137,7 @@ export default function PDV() {
   const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethod | null>(null);
   const [receivedAmount, setReceivedAmount] = useState<string>('');
   
+  const [discountType, setDiscountType] = useState<'percent' | 'fixed'>('percent');
   const [discountPercent, setDiscountPercent] = useState<number>(0);
   const [surchargeAmount, setSurchargeAmount] = useState<number>(0);
   
@@ -1054,7 +1055,9 @@ export default function PDV() {
 
   // Calculations
   const subtotal = cart.reduce((acc, item) => acc + item.subtotal, 0);
-  const discountAmount = Number(((subtotal * discountPercent) / 100).toFixed(2));
+  const discountAmount = discountType === 'percent'
+    ? Number(((subtotal * Math.min(100, Math.max(0, discountPercent))) / 100).toFixed(2))
+    : Number(Math.min(subtotal, Math.max(0, discountPercent)).toFixed(2));
   const finalTotal = Math.max(0, Number((subtotal - discountAmount + surchargeAmount).toFixed(2)));
   const changeAmount = receivedAmount ? Math.max(0, Number((Number(receivedAmount) - finalTotal).toFixed(2))) : 0;
 
@@ -2038,16 +2041,48 @@ export default function PDV() {
           {/* Quick Adjustments & Customer Row Combined */}
           <div className="grid grid-cols-3 gap-2">
             <div className="space-y-0.5">
-              <label className="text-[8px] text-gray-500 uppercase font-black tracking-widest ml-1 flex items-center gap-1">
-                <Percent className="w-2.5 h-2.5 text-gold-500" /> Desc (%)
-              </label>
+              <div className="flex items-center justify-between ml-1">
+                <label className="text-[8px] text-gray-500 uppercase font-black tracking-widest flex items-center gap-1">
+                  {discountType === 'percent' ? (
+                    <><Percent className="w-2.5 h-2.5 text-gold-500" /> Desc (%)</>
+                  ) : (
+                    <><DollarSign className="w-2.5 h-2.5 text-gold-500" /> Desc (R$)</>
+                  )}
+                </label>
+                <div className="flex items-center bg-ink-950 border border-white/10 rounded-md p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => { setDiscountType('percent'); setDiscountPercent(0); }}
+                    title="Desconto em Porcentagem (%)"
+                    className={`px-1.5 py-0.5 rounded text-[8px] font-black transition-all cursor-pointer ${
+                      discountType === 'percent' ? 'bg-gold-500 text-ink-950' : 'text-gray-400 hover:text-white'
+                    }`}
+                  >
+                    %
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setDiscountType('fixed'); setDiscountPercent(0); }}
+                    title="Desconto em Valor Fixo (R$)"
+                    className={`px-1.5 py-0.5 rounded text-[8px] font-black transition-all cursor-pointer ${
+                      discountType === 'fixed' ? 'bg-gold-500 text-ink-950' : 'text-gray-400 hover:text-white'
+                    }`}
+                  >
+                    R$
+                  </button>
+                </div>
+              </div>
               <input 
                 type="number"
                 min="0"
-                max="100"
+                step={discountType === 'fixed' ? '0.01' : '1'}
+                max={discountType === 'percent' ? 100 : subtotal || undefined}
                 value={discountPercent || ''}
-                onChange={e => setDiscountPercent(Math.min(100, Math.max(0, Number(e.target.value))))}
-                placeholder="0"
+                onChange={e => {
+                  const val = Math.max(0, Number(e.target.value));
+                  setDiscountPercent(discountType === 'percent' ? Math.min(100, val) : val);
+                }}
+                placeholder={discountType === 'fixed' ? '0,00' : '0'}
                 className="w-full bg-ink-950 border border-white/10 rounded-xl px-2.5 py-1.5 text-xs font-bold text-white focus:border-gold-500 focus:outline-none"
               />
             </div>

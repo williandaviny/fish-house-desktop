@@ -16,13 +16,17 @@ import {
   Clock,
   ChevronLeft,
   ChevronRight,
-  Barcode
+  Barcode,
+  Lock,
+  ShieldCheck,
+  X
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { motion, AnimatePresence } from 'motion/react';
 import { getOptimizedImageUrl } from '../utils/image';
 import { useScale } from '../services/scale/useScale';
 import { localDb } from '../services/local/localDb';
+import { getWhatsAppSettings, sendStockAdjustmentPin } from '../utils/whatsapp';
 
 type Product = {
   id: string;
@@ -96,6 +100,15 @@ export default function AdminInventory() {
   const [adjustMode, setAdjustMode] = useState<'add' | 'subtract'>('add');
   const [adjustReason, setAdjustReason] = useState('');
   const [isSubmittingAdjust, setIsSubmittingAdjust] = useState(false);
+
+  // Security PIN Verification State (WhatsApp Manager Approval)
+  const [isPinModalOpen, setIsPinModalOpen] = useState(false);
+  const [generatedPin, setGeneratedPin] = useState('');
+  const [pinExpiresAt, setPinExpiresAt] = useState<number>(0);
+  const [enteredPin, setEnteredPin] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [maskedManagerPhone, setMaskedManagerPhone] = useState('');
+  const [isSendingPin, setIsSendingPin] = useState(false);
 
   // Success message modal/alert
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -499,6 +512,44 @@ export default function AdminInventory() {
     }
   };
 
+  const requestAndSendPin = async () => {
+    const qtyNum = Number(adjustQty);
+    const prod = products.find(p => p.id === adjustProduct);
+    const loc = locations.find(l => l.id === adjustLocation);
+    const newPin = Math.floor(100000 + Math.random() * 900000).toString();
+
+    setIsSendingPin(true);
+    setPinError('');
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      const res = await sendStockAdjustmentPin({
+        productName: prod?.name || 'Produto',
+        locationName: loc?.nome || 'Estoque',
+        mode: adjustMode,
+        quantity: qtyNum,
+        unit: prod?.unit || 'un',
+        adjustType,
+        reason: adjustReason.trim(),
+        operatorEmail: user?.email,
+        pin: newPin
+      });
+
+      if (!res.sent) {
+        showNotification('error', res.error || 'Falha ao enviar PIN para o WhatsApp da gerente.');
+        return false;
+      }
+
+      setGeneratedPin(newPin);
+      setPinExpiresAt(Date.now() + 5 * 60 * 1000);
+      setEnteredPin('');
+      setMaskedManagerPhone(res.maskedPhone || '');
+      setIsPinModalOpen(true);
+      return true;
+    } finally {
+      setIsSendingPin(false);
+    }
+  };
+
   const handleSubmitAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjustProduct || !adjustLocation || !adjustQty) return;
@@ -508,6 +559,49 @@ export default function AdminInventory() {
       showNotification('error', 'A quantidade deve ser maior que zero.');
       return;
     }
+    if (!adjustReason.trim()) {
+      showNotification('error', 'Informe o motivo / justificativa para o ajuste manual.');
+      return;
+    }
+
+    const wpSettings = await getWhatsAppSettings();
+    const pinRequired = wpSettings?.whatsapp_evo_group_notifications?.stock_pin_enabled ?? true;
+
+    if (pinRequired) {
+      await requestAndSendPin();
+      return;
+    }
+
+    await executeStockAdjustment(false);
+  };
+
+  const handleConfirmPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError('');
+
+    if (!enteredPin.trim()) {
+      setPinError('Digite o PIN de 6 dígitos enviado para o WhatsApp da gerente.');
+      return;
+    }
+    if (Date.now() > pinExpiresAt) {
+      setPinError('Este PIN expirou (limite de 5 minutos). Clique em "Reenviar PIN".');
+      return;
+    }
+    if (enteredPin.trim() !== generatedPin) {
+      setPinError('PIN incorreto. Verifique o código no WhatsApp da gerente.');
+      return;
+    }
+
+    setIsPinModalOpen(false);
+    await executeStockAdjustment(true);
+  };
+
+  const executeStockAdjustment = async (authorizedByPin: boolean) => {
+    const qtyNum = Number(adjustQty);
+    if (!adjustProduct || !adjustLocation || qtyNum <= 0) return;
+
+    const reasonText = (adjustReason.trim() || `Ajuste manual (${adjustMode === 'add' ? 'Entrada' : 'Saída'})`) +
+      (authorizedByPin ? ' [PIN WhatsApp Autorizado]' : '');
 
     setIsSubmittingAdjust(true);
     try {
@@ -553,7 +647,7 @@ export default function AdminInventory() {
           destino_local_id: adjustMode === 'add' ? adjustLocation : null,
           tipo_movimentacao: adjustType,
           quantidade: qtyNum,
-          motivo: adjustReason || `Ajuste manual (${adjustMode === 'add' ? 'Entrada' : 'Saída'})`,
+          motivo: reasonText,
           usuario_id: user?.id,
           referencia_tipo: 'ajuste'
         });
@@ -562,6 +656,8 @@ export default function AdminInventory() {
       showNotification('success', 'Ajuste de estoque lançado com sucesso!');
       setAdjustQty('');
       setAdjustReason('');
+      setGeneratedPin('');
+      setEnteredPin('');
       
       // Refresh
       await fetchBalances();
@@ -585,13 +681,15 @@ export default function AdminInventory() {
             type: adjustType,
             quantity: qtyNum,
             mode: adjustMode,
-            reason: adjustReason || `Ajuste manual (${adjustMode === 'add' ? 'Entrada' : 'Saída'})`
+            reason: reasonText
           },
           created_at: new Date().toISOString()
         });
         showNotification('success', 'Ajuste gravado localmente e agendado para sincronizar com a nuvem!');
         setAdjustQty('');
         setAdjustReason('');
+        setGeneratedPin('');
+        setEnteredPin('');
       } catch (queueErr) {
         showNotification('error', 'Falha ao lançar ajuste: ' + err.message);
       }
@@ -1132,10 +1230,14 @@ export default function AdminInventory() {
 
                   <button
                     type="submit"
-                    disabled={isSubmittingAdjust}
-                    className="w-full bg-gold-500 hover:bg-gold-600 disabled:opacity-50 text-ink-950 font-black py-4 rounded-2xl uppercase tracking-widest text-xs transition-all shadow-lg shadow-gold-500/10 flex items-center justify-center gap-2"
+                    disabled={isSubmittingAdjust || isSendingPin}
+                    className="w-full bg-gold-500 hover:bg-gold-600 disabled:opacity-50 text-ink-950 font-black py-4 rounded-2xl uppercase tracking-widest text-xs transition-all shadow-lg shadow-gold-500/10 flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    {isSubmittingAdjust ? <RefreshCcw className="w-4.5 h-4.5 animate-spin" /> : 'Registrar Ajuste no Estoque'}
+                    {isSubmittingAdjust || isSendingPin ? (
+                      <><RefreshCcw className="w-4.5 h-4.5 animate-spin" /> {isSendingPin ? 'Enviando PIN para WhatsApp...' : 'Salvando...'}</>
+                    ) : (
+                      <><Lock className="w-4 h-4" /> Registrar Ajuste no Estoque</>
+                    )}
                   </button>
                 </form>
               </div>
@@ -1362,6 +1464,104 @@ export default function AdminInventory() {
                 Confirmar Peso
               </button>
             </div>
+          </motion.div>
+        </div>
+      )}
+
+      {/* MODAL DE PIN DE SEGURANÇA (APROVAÇÃO VIA WHATSAPP DA GERENTE) */}
+      {isPinModalOpen && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+          <div onClick={() => setIsPinModalOpen(false)} className="absolute inset-0 bg-black/80 backdrop-blur-md" />
+          <motion.div
+            initial={{ opacity: 0, scale: 0.95 }}
+            animate={{ opacity: 1, scale: 1 }}
+            className="relative bg-ink-900 border border-gold-500/30 w-full max-w-md rounded-3xl p-6 md:p-8 shadow-2xl space-y-6"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-gold-500/10 border border-gold-500/30 flex items-center justify-center text-gold-500 shrink-0">
+                  <ShieldCheck className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-display font-black text-white uppercase tracking-tight">
+                    PIN de Segurança
+                  </h3>
+                  <p className="text-xs text-gray-400">
+                    Autorização enviada ao WhatsApp {maskedManagerPhone ? `(${maskedManagerPhone})` : 'da gerente'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsPinModalOpen(false)}
+                className="p-2 text-gray-500 hover:text-white rounded-xl hover:bg-white/5 transition-all"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="bg-ink-950 border border-white/10 rounded-2xl p-4 space-y-1.5 text-xs">
+              <div className="flex justify-between">
+                <span className="text-gray-500">Produto:</span>
+                <span className="text-white font-bold">{products.find(p => p.id === adjustProduct)?.name}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Operação:</span>
+                <span className={`font-black ${adjustMode === 'add' ? 'text-green-400' : 'text-red-400'}`}>
+                  {adjustMode === 'add' ? '(+) Entrada' : '(-) Saída'} de {adjustQty} {products.find(p => p.id === adjustProduct)?.unit}
+                </span>
+              </div>
+              <div className="pt-1 border-t border-white/5">
+                <span className="text-gray-500 block">Justificativa:</span>
+                <span className="text-gray-300 italic">{adjustReason}</span>
+              </div>
+            </div>
+
+            <form onSubmit={handleConfirmPin} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-[10px] text-gray-400 uppercase font-black tracking-widest ml-1">
+                  Digite o PIN de 6 dígitos
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  autoFocus
+                  value={enteredPin}
+                  onChange={e => {
+                    setEnteredPin(e.target.value.replace(/\D/g, ''));
+                    setPinError('');
+                  }}
+                  placeholder="000000"
+                  className="w-full bg-ink-950 border border-gold-500/40 rounded-2xl py-4 px-6 text-center text-3xl font-mono font-black tracking-[0.4em] text-gold-400 focus:border-gold-500 focus:outline-none"
+                />
+              </div>
+
+              {pinError && (
+                <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-3 text-xs text-red-400 font-bold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{pinError}</span>
+                </div>
+              )}
+
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={isSendingPin}
+                  onClick={() => requestAndSendPin()}
+                  className="px-4 py-3.5 rounded-2xl bg-white/5 hover:bg-white/10 text-gray-300 text-xs font-bold uppercase tracking-wider border border-white/10 transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  {isSendingPin ? 'Enviando...' : 'Reenviar PIN'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingAdjust || enteredPin.length < 6}
+                  className="flex-1 bg-gold-500 hover:bg-gold-600 disabled:opacity-50 text-ink-950 font-black py-3.5 rounded-2xl uppercase tracking-widest text-xs transition-all shadow-lg shadow-gold-500/20 flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {isSubmittingAdjust ? <RefreshCcw className="w-4 h-4 animate-spin" /> : 'Confirmar Ajuste'}
+                </button>
+              </div>
+            </form>
           </motion.div>
         </div>
       )}

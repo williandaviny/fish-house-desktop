@@ -101,6 +101,8 @@ type SiteSettings = {
     status_changed: boolean;
     delivered: boolean;
     canceled: boolean;
+    manager_whatsapp?: string;
+    stock_pin_enabled?: boolean;
   };
   nfe_io_api_key?: string;
   nfe_io_company_id?: string;
@@ -1935,6 +1937,61 @@ export default function AdminSettings() {
                             <div className="w-9 h-5 bg-white/5 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-gray-500 peer-checked:after:bg-gold-500 after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-gold-500/20" />
                           </label>
                         </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Segurança & PIN de Estoque (WhatsApp da Gerente) */}
+                  <div className="pt-6 border-t border-white/5 space-y-6">
+                    <h4 className="text-sm font-black text-white uppercase tracking-widest flex items-center gap-2">
+                      🔐 PIN de Segurança para Ajuste de Estoque (Gerência)
+                    </h4>
+
+                    <div className="bg-white/5 rounded-3xl border border-white/10 p-6 space-y-5">
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <p className="text-xs font-black text-white uppercase tracking-wider">Exigir PIN via WhatsApp no Ajuste Manual</p>
+                          <p className="text-[11px] text-gray-400 mt-0.5">
+                            Ao lançar um ajuste manual de estoque, um PIN de 6 dígitos será enviado para o WhatsApp da gerente aprovar.
+                          </p>
+                        </div>
+                        <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={settings.whatsapp_evo_group_notifications?.stock_pin_enabled ?? true}
+                            onChange={e => setSettings({
+                              ...settings,
+                              whatsapp_evo_group_notifications: {
+                                ...settings.whatsapp_evo_group_notifications!,
+                                stock_pin_enabled: e.target.checked
+                              }
+                            })}
+                            className="sr-only peer"
+                          />
+                          <div className="w-11 h-6 bg-white/5 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-gray-500 peer-checked:after:bg-gold-500 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-gold-500/20" />
+                        </label>
+                      </div>
+
+                      <div className="space-y-2">
+                        <label className="text-[10px] text-gray-500 font-black uppercase tracking-[0.2em] ml-1">
+                          WhatsApp da Gerente (com DDD - Somente Números)
+                        </label>
+                        <input
+                          type="text"
+                          value={settings.whatsapp_evo_group_notifications?.manager_whatsapp || ''}
+                          placeholder="Ex: 47999999999"
+                          onChange={e => setSettings({
+                            ...settings,
+                            whatsapp_evo_group_notifications: {
+                              ...settings.whatsapp_evo_group_notifications!,
+                              manager_whatsapp: e.target.value.replace(/\D/g, '')
+                            }
+                          })}
+                          className="w-full bg-ink-950 border border-white/10 rounded-2xl p-4 text-white focus:border-gold-500 transition-all outline-none font-mono text-sm"
+                        />
+                        <p className="text-[10px] text-gray-500">
+                          Número que receberá o código PIN de autorização sempre que alguém tentar ajustar o estoque manualmente.
+                        </p>
                       </div>
                     </div>
                   </div>

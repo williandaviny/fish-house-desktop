@@ -15,6 +15,8 @@ export interface WhatsAppSettings {
     status_changed: boolean;
     delivered: boolean;
     canceled: boolean;
+    manager_whatsapp?: string;
+    stock_pin_enabled?: boolean;
   };
 }
 
@@ -302,4 +304,81 @@ export async function notifyClientPaymentConfirmed(order: any): Promise<boolean>
          `Agradecemos a preferência! ✨`;
 
   return sendEvoMessage(settings.whatsapp_evo_instance, settings.whatsapp_evo_token, destination, text);
+}
+
+/**
+ * Envia PIN de segurança de 6 dígitos para o WhatsApp da gerente para autorizar ajuste manual de estoque
+ */
+export async function sendStockAdjustmentPin(params: {
+  productName: string;
+  locationName: string;
+  mode: 'add' | 'subtract';
+  quantity: number;
+  unit: string;
+  adjustType: string;
+  reason: string;
+  operatorEmail?: string;
+  pin: string;
+}): Promise<{ sent: boolean; maskedPhone?: string; error?: string }> {
+  try {
+    const settings = await getWhatsAppSettings();
+    if (!settings || !settings.whatsapp_evo_enabled || !settings.whatsapp_evo_instance) {
+      return {
+        sent: false,
+        error: 'Integração Evolution API (WhatsApp) não está ativa. Ative em Configurações > WhatsApp.'
+      };
+    }
+
+    const managerPhone = (settings.whatsapp_evo_group_notifications?.manager_whatsapp || '').replace(/\D/g, '');
+    if (!managerPhone || managerPhone.length < 10) {
+      return {
+        sent: false,
+        error: 'WhatsApp da gerente não configurado. Informe o número em Configurações > WhatsApp.'
+      };
+    }
+
+    const typeLabels: Record<string, string> = {
+      ajuste_manual: 'Ajuste Manual',
+      perda_quebra: 'Perda ou Quebra',
+      descarte: 'Descarte / Desperdício',
+    };
+
+    const opText = params.mode === 'add' ? '➕ Entrada (+)' : '➖ Saída (-)';
+    const text =
+      `🔐 *AUTORIZAÇÃO DE AJUSTE DE ESTOQUE - FISH HOUSE*\n\n` +
+      `*Produto:* ${params.productName}\n` +
+      `*Local:* ${params.locationName}\n` +
+      `*Operação:* ${opText} ${params.quantity} ${params.unit}\n` +
+      `*Tipo:* ${typeLabels[params.adjustType] || params.adjustType}\n` +
+      `*Justificativa:* ${params.reason}\n` +
+      (params.operatorEmail ? `*Solicitante:* ${params.operatorEmail}\n` : '') +
+      `\n🔑 *PIN DE SEGURANÇA:* *${params.pin}*\n` +
+      `_(Válido por 5 minutos)_`;
+
+    const ok = await sendEvoMessage(
+      settings.whatsapp_evo_instance,
+      settings.whatsapp_evo_token,
+      managerPhone,
+      text
+    );
+
+    if (!ok) {
+      return {
+        sent: false,
+        error: 'Não foi possível enviar o PIN pelo WhatsApp. Verifique a conexão da instância Evolution API.'
+      };
+    }
+
+    const last4 = managerPhone.slice(-4);
+    return {
+      sent: true,
+      maskedPhone: `****-${last4}`
+    };
+  } catch (err: any) {
+    console.error('Erro ao enviar PIN de estoque:', err);
+    return {
+      sent: false,
+      error: err?.message || 'Erro inesperado ao enviar PIN via WhatsApp.'
+    };
+  }
 }
