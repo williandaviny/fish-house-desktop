@@ -109,6 +109,14 @@ export default function AdminInventory() {
   const [pinError, setPinError] = useState('');
   const [maskedManagerPhone, setMaskedManagerPhone] = useState('');
   const [isSendingPin, setIsSendingPin] = useState(false);
+  const [pinUnlockedUntil, setPinUnlockedUntil] = useState<number>(() => {
+    try {
+      const saved = Number(sessionStorage.getItem('fishhouse_stock_pin_unlocked_until') || '0');
+      return saved > Date.now() ? saved : 0;
+    } catch {
+      return 0;
+    }
+  });
 
   // Success message modal/alert
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -568,6 +576,17 @@ export default function AdminInventory() {
     const pinRequired = wpSettings?.whatsapp_evo_group_notifications?.stock_pin_enabled ?? true;
 
     if (pinRequired) {
+      let currentUnlockedUntil = pinUnlockedUntil;
+      try {
+        const saved = Number(sessionStorage.getItem('fishhouse_stock_pin_unlocked_until') || '0');
+        if (saved > currentUnlockedUntil) currentUnlockedUntil = saved;
+      } catch (_) {}
+
+      if (currentUnlockedUntil > Date.now()) {
+        await executeStockAdjustment(true);
+        return;
+      }
+
       await requestAndSendPin();
       return;
     }
@@ -591,6 +610,12 @@ export default function AdminInventory() {
       setPinError('PIN incorreto. Verifique o código no WhatsApp da gerente.');
       return;
     }
+
+    const unlockedUntil = Date.now() + 15 * 60 * 1000;
+    try {
+      sessionStorage.setItem('fishhouse_stock_pin_unlocked_until', String(unlockedUntil));
+    } catch (_) {}
+    setPinUnlockedUntil(unlockedUntil);
 
     setIsPinModalOpen(false);
     await executeStockAdjustment(true);
@@ -1104,9 +1129,30 @@ export default function AdminInventory() {
               {/* Form panel */}
               <div className="lg:col-span-2">
                 <form onSubmit={handleSubmitAdjustment} className="bg-ink-900 border border-white/10 rounded-3xl p-6 shadow-xl space-y-6">
-                  <h3 className="text-lg font-display font-bold text-white border-b border-white/5 pb-4 flex items-center gap-2">
-                    <SlidersHorizontal className="text-gold-500 w-5 h-5" /> Lançar Ajuste Manual / Perda
-                  </h3>
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/5 pb-4">
+                    <h3 className="text-lg font-display font-bold text-white flex items-center gap-2">
+                      <SlidersHorizontal className="text-gold-500 w-5 h-5" /> Lançar Ajuste Manual / Perda
+                    </h3>
+                    {pinUnlockedUntil > Date.now() && (
+                      <div className="flex items-center gap-2 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 px-3 py-1.5 rounded-xl text-[11px] font-bold">
+                        <ShieldCheck className="w-4 h-4 shrink-0" />
+                        <span>
+                          Liberado até {new Date(pinUnlockedUntil).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            try { sessionStorage.removeItem('fishhouse_stock_pin_unlocked_until'); } catch (_) {}
+                            setPinUnlockedUntil(0);
+                          }}
+                          className="ml-1 text-[10px] underline hover:text-white cursor-pointer"
+                          title="Bloquear ajustes novamente e exigir PIN"
+                        >
+                          Bloquear
+                        </button>
+                      </div>
+                    )}
+                  </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div className="space-y-1.5">
