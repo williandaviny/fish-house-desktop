@@ -1,21 +1,17 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  TrendingUp, 
-  TrendingDown, 
-  DollarSign, 
-  Calendar, 
-  Filter, 
-  CheckCircle2, 
-  AlertTriangle, 
-  Plus, 
-  FileText, 
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  TrendingUp,
+  DollarSign,
+  Filter,
+  CheckCircle2,
+  AlertTriangle,
+  Plus,
+  FileText,
   RefreshCcw,
   Clock,
   ArrowUpRight,
   ArrowDownRight,
   Calculator,
-  Layers,
-  ArrowRightLeft,
   ExternalLink,
   Printer,
   Repeat,
@@ -25,13 +21,39 @@ import {
   Trash2,
   Bell,
   CheckCircle,
-  CalendarDays
+  CalendarDays,
+  CreditCard,
+  BookOpen,
+  CheckSquare,
+  Square,
+  Store,
+  Globe,
 } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { motion, AnimatePresence } from 'motion/react';
 import { downloadFiscalDocumentBlob, triggerPrintAndDownload } from '../services/fiscal/fiscalService';
 import { LiquidationModal } from '../components/financial/LiquidationModal';
 import { RecurringExpensesManager } from '../components/financial/RecurringExpensesManager';
+import {
+  PeriodPreset,
+  formatBRL,
+  formatDateBR,
+  formatDateTimeBR,
+  getLocalDateStr,
+  getPeriodRange,
+  extractLocalDateStr,
+  isDateInRange,
+  exportToCSV,
+} from '../utils/formatters';
+import {
+  printExecutiveFinancialReport,
+  ReportMode,
+  ReportPaymentSummaryRow,
+  ReportLedgerRow,
+  ReportSaleRow,
+  ReportCaixaRow,
+} from '../utils/financialReport';
 
 type Company = {
   id: string;
@@ -46,6 +68,7 @@ type Supplier = {
 
 type AccountsPayable = {
   id: string;
+  empresa_id: string;
   descricao: string;
   categoria: string;
   valor: number;
@@ -66,6 +89,8 @@ type AccountsPayable = {
 
 type AccountsReceivable = {
   id: string;
+  empresa_id: string;
+  venda_id?: string | null;
   descricao: string;
   categoria: string;
   valor: number;
@@ -81,6 +106,17 @@ type AccountsReceivable = {
   empresas?: { nome_fantasia: string };
 };
 
+type CaixaMov = {
+  id: string;
+  created_at: string;
+  caixa_id: string;
+  empresa_id?: string;
+  tipo: 'suprimento' | 'sangria';
+  valor: number;
+  motivo: string;
+  operador_nome?: string;
+};
+
 type CaixaLog = {
   id: string;
   created_at: string;
@@ -92,18 +128,45 @@ type CaixaLog = {
   empresa_id: string;
   empresas?: { nome_fantasia: string };
   total_vendas?: number;
+  vendas_dinheiro?: number;
+  suprimentos?: number;
+  sangrias?: number;
+  esperado_dinheiro?: number;
 };
 
+type FinancialTab = 'ledger' | 'sales' | 'payables' | 'receivables' | 'recorrentes' | 'caixas' | 'fiscal';
+
+const VALID_TABS: FinancialTab[] = ['ledger', 'sales', 'payables', 'receivables', 'recorrentes', 'caixas', 'fiscal'];
+
 export default function AdminFinancial() {
-  const [activeTab, setActiveTab] = useState<'payables' | 'receivables' | 'recorrentes' | 'ledger' | 'caixas' | 'fiscal'>('payables');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTabParam = searchParams.get('tab') as FinancialTab | null;
+  const [activeTab, setActiveTabState] = useState<FinancialTab>(
+    initialTabParam && VALID_TABS.includes(initialTabParam) ? initialTabParam : 'ledger'
+  );
+
+  const setActiveTab = (tab: FinancialTab) => {
+    setActiveTabState(tab);
+    setSearchParams({ tab }, { replace: true });
+  };
+
+  useEffect(() => {
+    const param = searchParams.get('tab') as FinancialTab | null;
+    if (param && VALID_TABS.includes(param) && param !== activeTab) {
+      setActiveTabState(param);
+    }
+  }, [searchParams, activeTab]);
+
   const [loading, setLoading] = useState(true);
-  
   const [companies, setCompanies] = useState<Company[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
-  
+
   const [payables, setPayables] = useState<AccountsPayable[]>([]);
   const [receivables, setReceivables] = useState<AccountsReceivable[]>([]);
   const [caixas, setCaixas] = useState<CaixaLog[]>([]);
+  const [caixaMovs, setCaixaMovs] = useState<CaixaMov[]>([]);
+  const [pdvSales, setPdvSales] = useState<any[]>([]);
+  const [onlineOrders, setOnlineOrders] = useState<any[]>([]);
 
   // Fiscal states
   const [vendasFiscal, setVendasFiscal] = useState<any[]>([]);
@@ -113,13 +176,23 @@ export default function AdminFinancial() {
   const [emittingSaleId, setEmittingSaleId] = useState<string | null>(null);
   const [loadingDocId, setLoadingDocId] = useState<string | null>(null);
 
-  // Advanced Conta Azul Filter States
+  // Filtros globais
   const [filterCompany, setFilterCompany] = useState('all');
-  const [filterPeriod, setFilterPeriod] = useState<'all' | 'today' | 'this_week' | 'this_month' | 'next_month' | 'custom'>('this_month');
+  const [filterPeriod, setFilterPeriod] = useState<PeriodPreset>('this_month');
   const [filterStatus, setFilterStatus] = useState<'all' | 'vencidas' | 'vence_hoje' | 'a_vencer' | 'pago'>('all');
-  const [customStartDate, setCustomStartDate] = useState('');
-  const [customEndDate, setCustomEndDate] = useState('');
+  const [filterPayMethod, setFilterPayMethod] = useState<string>('all');
+  const [customStartDate, setCustomStartDate] = useState(() => getLocalDateStr(new Date(new Date().getFullYear(), new Date().getMonth(), 1)));
+  const [customEndDate, setCustomEndDate] = useState(() => getLocalDateStr());
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Filtros locais do Livro Caixa e Vendas/Conciliação
+  const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'all' | 'entrada' | 'saida'>('all');
+  const [salesChannelFilter, setSalesChannelFilter] = useState<'all' | 'PDV' | 'Online'>('all');
+  const [salesConcilFilter, setSalesConcilFilter] = useState<'all' | 'conciliada' | 'pendente' | 'cancelada'>('all');
+
+  // Seleção para conciliação / baixa em lote
+  const [selectedReceivableIds, setSelectedReceivableIds] = useState<string[]>([]);
+  const [isReconcilingBatch, setIsReconcilingBatch] = useState(false);
 
   // Liquidation Modal State
   const [activeLiquidation, setActiveLiquidation] = useState<{
@@ -130,25 +203,25 @@ export default function AdminFinancial() {
   // Launch Modals
   const [isPayableModalOpen, setIsPayableModalOpen] = useState(false);
   const [isReceivableModalOpen, setIsReceivableModalOpen] = useState(false);
-  
+
   const [newPayable, setNewPayable] = useState({
     descricao: '',
     categoria: 'aluguel',
     valor: '',
-    vencimento: new Date().toISOString().split('T')[0],
+    vencimento: getLocalDateStr(),
     empresa_id: '',
     fornecedor_id: '',
     is_parcelado: false,
     qtd_parcelas: 2,
     tipo_divisao: 'total' as 'total' | 'por_parcela',
-    intervalo: 'mensal' as 'mensal' | 'quinzenal' | 'semanal'
+    intervalo: 'mensal' as 'mensal' | 'quinzenal' | 'semanal',
   });
 
   const [newReceivable, setNewReceivable] = useState({
     descricao: '',
     categoria: 'venda_balcao',
     valor: '',
-    vencimento: new Date().toISOString().split('T')[0],
+    vencimento: getLocalDateStr(),
     empresa_id: '',
     cliente_nome: '',
   });
@@ -156,7 +229,6 @@ export default function AdminFinancial() {
   const [isSavingPayable, setIsSavingPayable] = useState(false);
   const [isSavingReceivable, setIsSavingReceivable] = useState(false);
 
-  // Notifications
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
@@ -171,21 +243,20 @@ export default function AdminFinancial() {
   const fetchInitialData = async () => {
     setLoading(true);
     try {
-      // 1. Fetch companies
-      const { data: comps } = await supabase.from('empresas').select('id, nome_fantasia');
-      setCompanies(comps || []);
-      if (comps && comps.length > 0) {
-        setNewPayable(prev => ({ ...prev, empresa_id: comps[0].id }));
-        setNewReceivable(prev => ({ ...prev, empresa_id: comps[0].id }));
+      const [compsRes, supsRes] = await Promise.all([
+        supabase.from('empresas').select('id, nome_fantasia'),
+        supabase.from('fornecedores').select('id, razao_social, nome_fantasia').order('razao_social'),
+      ]);
+
+      const comps = compsRes.data || [];
+      setCompanies(comps);
+      if (comps.length > 0) {
+        setNewPayable(prev => ({ ...prev, empresa_id: prev.empresa_id || comps[0].id }));
+        setNewReceivable(prev => ({ ...prev, empresa_id: prev.empresa_id || comps[0].id }));
       }
+      setSuppliers(supsRes.data || []);
 
-      // 2. Fetch suppliers
-      const { data: sups } = await supabase.from('fornecedores').select('id, razao_social, nome_fantasia').order('razao_social');
-      setSuppliers(sups || []);
-
-      // 3. Fetch financials
       await fetchFinancialRecords();
-
     } catch (err: any) {
       console.error(err);
       showNotification('error', 'Erro ao carregar dados financeiros: ' + err.message);
@@ -195,100 +266,145 @@ export default function AdminFinancial() {
   };
 
   const fetchFinancialRecords = async () => {
-    // 1. Payables
-    const { data: pay } = await supabase
-      .from('contas_pagar')
-      .select(`
-        *,
-        fornecedores (razao_social, nome_fantasia),
-        empresas (nome_fantasia)
-      `)
-      .order('vencimento', { ascending: true })
-      .limit(100);
-    setPayables(
-      (pay || []).map(p => ({
-        ...p,
-        valor: Number(p.valor)
-      }))
-    );
-
-    // 2. Receivables
-    const { data: rec } = await supabase
-      .from('contas_receber')
-      .select(`
-        *,
-        empresas (nome_fantasia)
-      `)
-      .order('vencimento', { ascending: true })
-      .limit(100);
-    setReceivables(
-      (rec || []).map(r => ({
-        ...r,
-        valor: Number(r.valor)
-      }))
-    );
-
-    // 3. Caixas & their sales
-    const { data: cx } = await supabase
-      .from('caixas')
-      .select(`
-        *,
-        empresas (nome_fantasia)
-      `)
-      .order('created_at', { ascending: false })
-      .limit(30);
-
-    if (cx) {
-      // Fetch sales totals for all caixas in a single batch query (eliminates N+1 egress overhead)
-      const caixaIds = cx.map((c: any) => c.id);
-      const { data: sales } = await supabase
+    const [payRes, recRes, cxRes, vendasRes, ordersRes] = await Promise.all([
+      supabase
+        .from('contas_pagar')
+        .select('*, fornecedores(razao_social, nome_fantasia), empresas(nome_fantasia)')
+        .order('vencimento', { ascending: true })
+        .limit(2000),
+      supabase
+        .from('contas_receber')
+        .select('*, empresas(nome_fantasia)')
+        .order('vencimento', { ascending: true })
+        .limit(2000),
+      supabase
+        .from('caixas')
+        .select('*, empresas(nome_fantasia)')
+        .order('created_at', { ascending: false })
+        .limit(60),
+      supabase
         .from('vendas')
-        .select('caixa_id, valor_final')
-        .in('caixa_id', caixaIds)
-        .eq('status', 'concluida');
-      
-      const salesByCaixa: Record<string, number> = {};
-      (sales || []).forEach((s: any) => {
-        salesByCaixa[s.caixa_id] = (salesByCaixa[s.caixa_id] || 0) + Number(s.valor_final);
+        .select('id, created_at, caixa_id, empresa_id, valor_total, desconto, acrescimo, valor_final, status, status_fiscal, observacoes, customers:cliente_id(name), empresas(nome_fantasia), pagamentos_venda(id, valor, parcelas, status_recebimento, data_prevista, formas_pagamento(id, nome, tipo, recebimento_imediato, taxa))')
+        .order('created_at', { ascending: false })
+        .limit(2000),
+      supabase
+        .from('orders')
+        .select('id, created_at, customer_name, payment_method, payment_status, order_status, total_amount, final_amount')
+        .order('created_at', { ascending: false })
+        .limit(2000),
+    ]);
+
+    let movsList: CaixaMov[] = [];
+    try {
+      const { data: movsData } = await supabase
+        .from('movimentacoes_caixa')
+        .select('id, created_at, caixa_id, empresa_id, tipo, valor, motivo, operador_nome')
+        .order('created_at', { ascending: false })
+        .limit(2000);
+      movsList = (movsData || []).map((m: any) => ({
+        ...m,
+        valor: Number(m.valor || 0),
+      }));
+    } catch (_) {
+      movsList = [];
+    }
+
+    setPayables(
+      (payRes.data || []).map((p: any) => ({
+        ...p,
+        valor: Number(p.valor || 0),
+        valor_pago: p.valor_pago != null ? Number(p.valor_pago) : undefined,
+      }))
+    );
+
+    setReceivables(
+      (recRes.data || []).map((r: any) => ({
+        ...r,
+        valor: Number(r.valor || 0),
+        valor_pago: r.valor_pago != null ? Number(r.valor_pago) : undefined,
+      }))
+    );
+
+    const salesData = vendasRes.data || [];
+    setPdvSales(salesData);
+    setOnlineOrders(ordersRes.data || []);
+    setCaixaMovs(movsList);
+
+    // Monta visão precisa dos Turnos de Caixa (Dinheiro na gaveta vs Vendas totais)
+    const cx = cxRes.data || [];
+    const salesTotalsByCaixa: Record<string, { total: number; dinheiro: number }> = {};
+    salesData
+      .filter((s: any) => s.status === 'concluida' && s.caixa_id)
+      .forEach((s: any) => {
+        if (!salesTotalsByCaixa[s.caixa_id]) {
+          salesTotalsByCaixa[s.caixa_id] = { total: 0, dinheiro: 0 };
+        }
+        salesTotalsByCaixa[s.caixa_id].total += Number(s.valor_final || 0);
+        (s.pagamentos_venda || []).forEach((p: any) => {
+          if (p.formas_pagamento?.tipo === 'dinheiro') {
+            salesTotalsByCaixa[s.caixa_id].dinheiro += Number(p.valor || 0);
+          }
+        });
       });
 
-      const updatedCaixas = cx.map((c: any) => ({
-        ...c,
-        saldo_inicial: Number(c.saldo_inicial),
-        saldo_final: c.saldo_final ? Number(c.saldo_final) : undefined,
-        total_vendas: salesByCaixa[c.id] || 0
-      }));
-      setCaixas(updatedCaixas);
-    }
+    const movTotalsByCaixa: Record<string, { suprimentos: number; sangrias: number }> = {};
+    movsList.forEach(m => {
+      if (!movTotalsByCaixa[m.caixa_id]) {
+        movTotalsByCaixa[m.caixa_id] = { suprimentos: 0, sangrias: 0 };
+      }
+      if (m.tipo === 'suprimento') movTotalsByCaixa[m.caixa_id].suprimentos += m.valor;
+      if (m.tipo === 'sangria') movTotalsByCaixa[m.caixa_id].sangrias += m.valor;
+    });
+
+    setCaixas(
+      cx.map((c: any) => {
+        const sTot = salesTotalsByCaixa[c.id] || { total: 0, dinheiro: 0 };
+        const mTot = movTotalsByCaixa[c.id] || { suprimentos: 0, sangrias: 0 };
+        const saldoInicial = Number(c.saldo_inicial || 0);
+        const esperadoDinheiro = saldoInicial + sTot.dinheiro + mTot.suprimentos - mTot.sangrias;
+        return {
+          ...c,
+          saldo_inicial: saldoInicial,
+          saldo_final: c.saldo_final != null ? Number(c.saldo_final) : undefined,
+          total_vendas: sTot.total,
+          vendas_dinheiro: sTot.dinheiro,
+          suprimentos: mTot.suprimentos,
+          sangrias: mTot.sangrias,
+          esperado_dinheiro: esperadoDinheiro,
+        };
+      })
+    );
+    setSelectedReceivableIds([]);
   };
 
   const fetchFiscalData = async () => {
     setLoadingFiscal(true);
     try {
-      const { data: sales, error: salesErr } = await supabase
-        .from('vendas')
-        .select('id, created_at, valor_total, valor_final, desconto, acrescimo, status, status_fiscal, cliente_id, customers:cliente_id(name)')
-        .order('created_at', { ascending: false })
-        .limit(100);
-      if (salesErr) throw salesErr;
+      const [salesRes, docsRes, tefRes] = await Promise.all([
+        supabase
+          .from('vendas')
+          .select('id, created_at, valor_total, valor_final, desconto, acrescimo, status, status_fiscal, cliente_id, customers:cliente_id(name)')
+          .order('created_at', { ascending: false })
+          .limit(200),
+        supabase
+          .from('documentos_fiscais')
+          .select('id, referencia_id, referencia_tipo, tipo_documento, status, pdf_url, xml_url, protocolo, erro_retorno, created_at, chave')
+          .eq('referencia_tipo', 'venda')
+          .order('created_at', { ascending: false })
+          .limit(200),
+        supabase
+          .from('tef_transacoes')
+          .select('id, venda_id, nsu, autorizacao, rede, bandeira, valor, tipo, parcelas, status, created_at')
+          .order('created_at', { ascending: false })
+          .limit(200),
+      ]);
 
-      const { data: docs, error: docsErr } = await supabase
-        .from('documentos_fiscais')
-        .select('id, referencia_id, referencia_tipo, tipo_documento, status, pdf_url, xml_url, protocolo, erro_retorno, created_at, chave')
-        .eq('referencia_tipo', 'venda')
-        .order('created_at', { ascending: false })
-        .limit(100);
-      if (docsErr) throw docsErr;
+      if (salesRes.error) throw salesRes.error;
+      if (docsRes.error) throw docsRes.error;
 
-      const { data: tefTrans } = await supabase
-        .from('tef_transacoes')
-        .select('id, venda_id, nsu, autorizacao, rede, bandeira, valor, tipo, parcelas, status, created_at')
-        .order('created_at', { ascending: false })
-        .limit(100);
-
-      setVendasFiscal(sales || []);
-      setDocsFiscal(docs || []);
-      setTefTransactions(tefTrans || []);
+      setVendasFiscal(salesRes.data || []);
+      setDocsFiscal(docsRes.data || []);
+      setTefTransactions(tefRes.data || []);
     } catch (err: any) {
       console.error('Erro ao buscar dados fiscais:', err);
       showNotification('error', 'Erro ao carregar dados fiscais: ' + err.message);
@@ -297,6 +413,12 @@ export default function AdminFinancial() {
     }
   };
 
+  useEffect(() => {
+    if (activeTab === 'fiscal') {
+      fetchFiscalData();
+    }
+  }, [activeTab]);
+
   const handleEmitInvoice = async (saleId: string) => {
     setEmittingSaleId(saleId);
     try {
@@ -304,20 +426,17 @@ export default function AdminFinancial() {
         body: {
           referencia_tipo: 'venda',
           referencia_id: saleId,
-          tipo_documento: 'nfce'
-        }
+          tipo_documento: 'nfce',
+        },
       });
-
       if (error) throw error;
       if (data && !data.success) {
         throw new Error(data.error || data.message || 'Erro de validação ou processamento na API');
       }
 
       showNotification('success', 'Enviado para a SEFAZ... Verificando autorização.');
-      // Aguarda 4 segundos para a NFe.io receber o retorno da SEFAZ
       await new Promise(r => setTimeout(r, 4000));
       await fetchFiscalData();
-
       showNotification('success', 'Status da Nota Fiscal atualizado com a SEFAZ! ✨');
     } catch (err: any) {
       console.error(err);
@@ -339,15 +458,7 @@ export default function AdminFinancial() {
           <title>Comprovante de Venda - Fish House</title>
           <style>
             @page { margin: 0; }
-            body { 
-              font-family: 'Courier New', Courier, monospace; 
-              padding: 15px; 
-              width: 80mm; 
-              margin: 0 auto;
-              color: black;
-              font-size: 11px;
-              line-height: 1.3;
-            }
+            body { font-family: 'Courier New', Courier, monospace; padding: 15px; width: 80mm; margin: 0 auto; color: black; font-size: 11px; line-height: 1.3; }
             .center { text-align: center; }
             .line { border-bottom: 1px dashed #000; margin: 8px 0; }
             .flex-bw { display: flex; justify-content: space-between; font-weight: bold; }
@@ -356,20 +467,19 @@ export default function AdminFinancial() {
         <body onload="window.print(); window.close();">
           <div class="center">
             <h2 style="margin: 0; font-size: 14px;">FISH HOUSE PEIXARIA</h2>
-            <p style="margin: 2px 0; font-size: 10px;">COMPROVANTE DE VENDA DE TESTE</p>
-            <p style="margin: 0; font-size: 9px;">${new Date(venda.created_at).toLocaleString('pt-BR')}</p>
+            <p style="margin: 2px 0; font-size: 10px;">COMPROVANTE DE VENDA</p>
+            <p style="margin: 0; font-size: 9px;">${formatDateTimeBR(venda.created_at)}</p>
           </div>
           <div class="line"></div>
           <div><strong>CLIENTE:</strong> ${venda.customers?.name || 'Consumidor Final'}</div>
           <div class="line"></div>
           <div class="flex-bw" style="font-size: 13px;">
             <span>TOTAL FINAL:</span>
-            <span>R$ ${Number(venda.valor_final).toFixed(2)}</span>
+            <span>${formatBRL(venda.valor_final)}</span>
           </div>
           <div class="line"></div>
           <div class="center" style="font-size: 9px; margin-top: 10px;">
-            Obrigado pela preferência!<br/>
-            Fish House Peixaria Premium
+            Obrigado pela preferência!<br/>Fish House Peixaria Premium
           </div>
         </body>
       </html>
@@ -384,7 +494,6 @@ export default function AdminFinancial() {
     }
     const docKey = `${invoiceIdOrChave}_${format}`;
     setLoadingDocId(docKey);
-
     try {
       const res = await downloadFiscalDocumentBlob(invoiceIdOrChave, format, vendaObj?.id);
       if (res) {
@@ -412,15 +521,7 @@ export default function AdminFinancial() {
           <title>Comprovante TEF - Fish House</title>
           <style>
             @page { margin: 0; }
-            body { 
-              font-family: 'Courier New', Courier, monospace; 
-              padding: 15px; 
-              width: 80mm; 
-              margin: 0 auto;
-              color: black;
-              font-size: 11px;
-              line-height: 1.2;
-            }
+            body { font-family: 'Courier New', Courier, monospace; padding: 15px; width: 80mm; margin: 0 auto; color: black; font-size: 11px; line-height: 1.2; }
           </style>
         </head>
         <body onload="window.print(); window.close();">
@@ -431,14 +532,12 @@ export default function AdminFinancial() {
     printWindow.document.close();
   };
 
-  useEffect(() => {
-    if (activeTab === 'fiscal') {
-      fetchFiscalData();
-    }
-  }, [activeTab]);
-
-  // Today's date reference
-  const todayStr = new Date().toISOString().split('T')[0];
+  // Today's local date reference
+  const todayStr = getLocalDateStr();
+  const periodRange = useMemo(
+    () => getPeriodRange(filterPeriod, customStartDate, customEndDate),
+    [filterPeriod, customStartDate, customEndDate]
+  );
 
   // Liquidation Confirmation
   const handleConfirmLiquidation = async (data: {
@@ -463,13 +562,13 @@ export default function AdminFinancial() {
             forma_pagamento: data.paymentMethod,
             juros_multa: data.jurosMulta,
             desconto: data.desconto,
-            observacoes: data.notes || (item as AccountsPayable).observacoes || null
+            observacoes: data.notes || (item as AccountsPayable).observacoes || null,
           })
           .eq('id', item.id);
-
         if (error) throw error;
         showNotification('success', `Conta "${item.descricao}" baixada com sucesso como PAGA!`);
       } else {
+        const recItem = item as AccountsReceivable;
         const { error } = await supabase
           .from('contas_receber')
           .update({
@@ -479,11 +578,19 @@ export default function AdminFinancial() {
             forma_pagamento: data.paymentMethod,
             juros_multa: data.jurosMulta,
             desconto: data.desconto,
-            observacoes: data.notes || (item as AccountsReceivable).observacoes || null
+            observacoes: data.notes || recItem.observacoes || null,
           })
           .eq('id', item.id);
-
         if (error) throw error;
+
+        // Se vinculada a uma venda do PDV, marca os pagamentos da venda como recebidos
+        if (recItem.venda_id) {
+          await supabase
+            .from('pagamentos_venda')
+            .update({ status_recebimento: 'recebido' })
+            .eq('venda_id', recItem.venda_id);
+        }
+
         showNotification('success', `Conta "${item.descricao}" baixada com sucesso como RECEBIDA!`);
       }
 
@@ -495,6 +602,47 @@ export default function AdminFinancial() {
     }
   };
 
+  // Conciliação / Recebimento em Lote
+  const handleBatchReconcile = async (idsToReconcile: string[]) => {
+    if (idsToReconcile.length === 0) return;
+    const targets = receivables.filter(r => idsToReconcile.includes(r.id) && r.status !== 'pago' && r.status !== 'cancelado');
+    if (targets.length === 0) return;
+
+    const totalSum = targets.reduce((s, t) => s + t.valor, 0);
+    if (!confirm(`Confirmar conciliação / recebimento de ${targets.length} título(s) totalizando ${formatBRL(totalSum)} com data de hoje (${formatDateBR(todayStr)})?`)) {
+      return;
+    }
+
+    setIsReconcilingBatch(true);
+    try {
+      const targetIds = targets.map(t => t.id);
+      const { error } = await supabase
+        .from('contas_receber')
+        .update({
+          status: 'pago',
+          data_recebimento: todayStr,
+        })
+        .in('id', targetIds);
+
+      if (error) throw error;
+
+      const vendaIds = Array.from(new Set(targets.map(t => t.venda_id).filter(Boolean) as string[]));
+      if (vendaIds.length > 0) {
+        await supabase
+          .from('pagamentos_venda')
+          .update({ status_recebimento: 'recebido' })
+          .in('venda_id', vendaIds);
+      }
+
+      showNotification('success', `${targets.length} título(s) conciliado(s) (${formatBRL(totalSum)})! ✨`);
+      await fetchFinancialRecords();
+    } catch (err: any) {
+      showNotification('error', 'Erro na conciliação em lote: ' + err.message);
+    } finally {
+      setIsReconcilingBatch(false);
+    }
+  };
+
   // Reopen / Estornar Title
   const handleReopenBill = async (id: string, type: 'payable' | 'receivable') => {
     if (!confirm('Deseja estornar esta baixa e reabrir o título como PENDENTE?')) return;
@@ -502,24 +650,23 @@ export default function AdminFinancial() {
       if (type === 'payable') {
         const { error } = await supabase
           .from('contas_pagar')
-          .update({
-            status: 'pendente',
-            data_pagamento: null,
-            valor_pago: null
-          })
+          .update({ status: 'pendente', data_pagamento: null, valor_pago: null })
           .eq('id', id);
         if (error) throw error;
         showNotification('success', 'Conta a Pagar reaberta como PENDENTE!');
       } else {
+        const recItem = receivables.find(r => r.id === id);
         const { error } = await supabase
           .from('contas_receber')
-          .update({
-            status: 'pendente',
-            data_recebimento: null,
-            valor_pago: null
-          })
+          .update({ status: 'pendente', data_recebimento: null, valor_pago: null })
           .eq('id', id);
         if (error) throw error;
+        if (recItem?.venda_id) {
+          await supabase
+            .from('pagamentos_venda')
+            .update({ status_recebimento: 'pendente' })
+            .eq('venda_id', recItem.venda_id);
+        }
         showNotification('success', 'Conta a Receber reaberta como PENDENTE!');
       }
       await fetchFinancialRecords();
@@ -533,10 +680,7 @@ export default function AdminFinancial() {
     if (!confirm('Deseja realmente excluir este lançamento financeiro?')) return;
     try {
       const table = type === 'payable' ? 'contas_pagar' : 'contas_receber';
-      const { error } = await supabase
-        .from(table)
-        .delete()
-        .eq('id', id);
+      const { error } = await supabase.from(table).delete().eq('id', id);
       if (error) throw error;
       showNotification('success', 'Lançamento excluído com sucesso.');
       await fetchFinancialRecords();
@@ -545,7 +689,7 @@ export default function AdminFinancial() {
     }
   };
 
-  // Save Manual Payable (suporta parcela única ou múltiplas parcelas com cálculo automático de vencimentos)
+  // Save Manual Payable
   const handleSavePayable = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPayable.descricao || !newPayable.valor || !newPayable.empresa_id) return;
@@ -554,7 +698,6 @@ export default function AdminFinancial() {
     try {
       const rawValor = Number(newPayable.valor);
       const parcelasQtd = newPayable.is_parcelado ? Math.max(2, Math.min(60, Number(newPayable.qtd_parcelas) || 2)) : 1;
-      
       const valorPorParcela = newPayable.is_parcelado
         ? (newPayable.tipo_divisao === 'total' ? Number((rawValor / parcelasQtd).toFixed(2)) : rawValor)
         : rawValor;
@@ -565,19 +708,17 @@ export default function AdminFinancial() {
       for (let i = 0; i < parcelasQtd; i++) {
         let dueDate: Date;
         if (newPayable.intervalo === 'quinzenal') {
-          dueDate = new Date(ano, mes - 1, dia + (i * 15));
+          dueDate = new Date(ano, mes - 1, dia + i * 15);
         } else if (newPayable.intervalo === 'semanal') {
-          dueDate = new Date(ano, mes - 1, dia + (i * 7));
+          dueDate = new Date(ano, mes - 1, dia + i * 7);
         } else {
-          // Mensal mantendo o dia base do mês (com ajuste para meses mais curtos)
-          dueDate = new Date(ano, (mes - 1) + i, dia);
-          // Se o mês estourou (ex: dia 31 em fevereiro), ajusta para o último dia válido
+          dueDate = new Date(ano, mes - 1 + i, dia);
           if (dueDate.getDate() !== dia && dia > 28) {
-            dueDate = new Date(ano, (mes - 1) + i + 1, 0);
+            dueDate = new Date(ano, mes - 1 + i + 1, 0);
           }
         }
 
-        const dateStr = dueDate.toISOString().split('T')[0];
+        const dateStr = getLocalDateStr(dueDate);
         const descFinal = parcelasQtd > 1
           ? `${newPayable.descricao.trim()} (${i + 1}/${parcelasQtd})`
           : newPayable.descricao.trim();
@@ -589,20 +730,17 @@ export default function AdminFinancial() {
           vencimento: dateStr,
           empresa_id: newPayable.empresa_id,
           fornecedor_id: newPayable.fornecedor_id || null,
-          status: 'pendente'
+          status: 'pendente',
         });
       }
 
-      const { error } = await supabase
-        .from('contas_pagar')
-        .insert(itemsToInsert);
-
+      const { error } = await supabase.from('contas_pagar').insert(itemsToInsert);
       if (error) throw error;
-      
+
       showNotification(
-        'success', 
-        parcelasQtd > 1 
-          ? `Lançamento parcelado em ${parcelasQtd}x de R$ ${valorPorParcela.toFixed(2)} cadastrado com sucesso!`
+        'success',
+        parcelasQtd > 1
+          ? `Lançamento parcelado em ${parcelasQtd}x de ${formatBRL(valorPorParcela)} cadastrado com sucesso!`
           : 'Conta a Pagar cadastrada com sucesso!'
       );
       setIsPayableModalOpen(false);
@@ -612,9 +750,8 @@ export default function AdminFinancial() {
         valor: '',
         fornecedor_id: '',
         is_parcelado: false,
-        qtd_parcelas: 2
+        qtd_parcelas: 2,
       }));
-
       await fetchFinancialRecords();
     } catch (err: any) {
       showNotification('error', 'Falha ao cadastrar: ' + err.message);
@@ -630,29 +767,20 @@ export default function AdminFinancial() {
 
     setIsSavingReceivable(true);
     try {
-      const { error } = await supabase
-        .from('contas_receber')
-        .insert([{
-          descricao: newReceivable.descricao,
-          categoria: newReceivable.categoria,
-          valor: Number(newReceivable.valor),
-          vencimento: newReceivable.vencimento,
-          empresa_id: newReceivable.empresa_id,
-          cliente_nome: newReceivable.cliente_nome || 'Cliente Geral',
-          status: 'pendente'
-        }]);
-
+      const { error } = await supabase.from('contas_receber').insert([{
+        descricao: newReceivable.descricao,
+        categoria: newReceivable.categoria,
+        valor: Number(newReceivable.valor),
+        vencimento: newReceivable.vencimento,
+        empresa_id: newReceivable.empresa_id,
+        cliente_nome: newReceivable.cliente_nome || 'Cliente Geral',
+        status: 'pendente',
+      }]);
       if (error) throw error;
-      
+
       showNotification('success', 'Conta a Receber cadastrada com sucesso!');
       setIsReceivableModalOpen(false);
-      setNewReceivable(prev => ({
-        ...prev,
-        descricao: '',
-        valor: '',
-        cliente_nome: ''
-      }));
-
+      setNewReceivable(prev => ({ ...prev, descricao: '', valor: '', cliente_nome: '' }));
       await fetchFinancialRecords();
     } catch (err: any) {
       showNotification('error', 'Falha ao cadastrar: ' + err.message);
@@ -661,55 +789,17 @@ export default function AdminFinancial() {
     }
   };
 
-  // Advanced Date Filter Utility
-  const filterByPeriod = (recordDateStr?: string) => {
+  // Helpers de filtro por período e forma de pagamento
+  const matchesPeriod = (dateStr?: string | null) => {
     if (filterPeriod === 'all') return true;
-    if (!recordDateStr) return false;
-    const dateStr = recordDateStr.substring(0, 10);
-    const now = new Date();
-    
-    if (filterPeriod === 'today') {
-      return dateStr === todayStr;
-    }
-    if (filterPeriod === 'this_week') {
-      const curr = new Date();
-      const firstDay = new Date(curr.setDate(curr.getDate() - curr.getDay() + (curr.getDay() === 0 ? -6 : 1))); // monday
-      const lastDay = new Date(firstDay);
-      lastDay.setDate(lastDay.getDate() + 6); // sunday
-      const fStr = firstDay.toISOString().split('T')[0];
-      const lStr = lastDay.toISOString().split('T')[0];
-      return dateStr >= fStr && dateStr <= lStr;
-    }
-    if (filterPeriod === 'this_month') {
-      const curYear = now.getFullYear();
-      const curMonth = String(now.getMonth() + 1).padStart(2, '0');
-      return dateStr.startsWith(`${curYear}-${curMonth}`);
-    }
-    if (filterPeriod === 'next_month') {
-      let nextMonth = now.getMonth() + 2;
-      let nextYear = now.getFullYear();
-      if (nextMonth > 12) {
-        nextMonth = 1;
-        nextYear += 1;
-      }
-      return dateStr.startsWith(`${nextYear}-${String(nextMonth).padStart(2, '0')}`);
-    }
-    if (filterPeriod === 'custom') {
-      if (customStartDate && dateStr < customStartDate) return false;
-      if (customEndDate && dateStr > customEndDate) return false;
-      return true;
-    }
-    return true;
+    return isDateInRange(dateStr, periodRange.startDate, periodRange.endDate);
   };
 
-  // Status Filter Helpers
   const matchesPayableStatus = (p: AccountsPayable) => {
     if (filterStatus === 'all') return true;
     if (filterStatus === 'pago') return p.status === 'pago';
-    
-    // Non-paid accounts
     if (p.status !== 'pago' && p.status !== 'cancelado') {
-      const venc = p.vencimento.substring(0, 10);
+      const venc = extractLocalDateStr(p.vencimento);
       if (filterStatus === 'vencidas') return venc < todayStr;
       if (filterStatus === 'vence_hoje') return venc === todayStr;
       if (filterStatus === 'a_vencer') return venc > todayStr;
@@ -720,9 +810,8 @@ export default function AdminFinancial() {
   const matchesReceivableStatus = (r: AccountsReceivable) => {
     if (filterStatus === 'all') return true;
     if (filterStatus === 'pago') return r.status === 'pago';
-    
     if (r.status !== 'pago' && r.status !== 'cancelado') {
-      const venc = r.vencimento.substring(0, 10);
+      const venc = extractLocalDateStr(r.vencimento);
       if (filterStatus === 'vencidas') return venc < todayStr;
       if (filterStatus === 'vence_hoje') return venc === todayStr;
       if (filterStatus === 'a_vencer') return venc > todayStr;
@@ -730,288 +819,731 @@ export default function AdminFinancial() {
     return false;
   };
 
-  // Filtered Payables
-  const getFilteredPayables = () => {
-    return payables.filter(p => {
-      const matchesCompany = filterCompany === 'all' || p.empresa_id === filterCompany;
-      const matchesStat = matchesPayableStatus(p);
-      const matchesPer = filterByPeriod(p.status === 'pago' && p.data_pagamento ? p.data_pagamento : p.vencimento);
-      
-      const supName = p.fornecedores?.nome_fantasia || p.fornecedores?.razao_social || '';
-      const matchesSearch = !searchQuery || 
-        p.descricao.toLowerCase().includes(searchQuery.toLowerCase()) || 
-        supName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.categoria.toLowerCase().includes(searchQuery.toLowerCase());
+  const filteredPay = useMemo(() => payables.filter(p => {
+    const matchesCompany = filterCompany === 'all' || p.empresa_id === filterCompany;
+    const matchesStat = matchesPayableStatus(p);
+    const matchesPer = matchesPeriod(p.status === 'pago' && p.data_pagamento ? p.data_pagamento : p.vencimento);
+    const supName = p.fornecedores?.nome_fantasia || p.fornecedores?.razao_social || '';
+    const q = searchQuery.toLowerCase();
+    const matchesSearch = !q || p.descricao.toLowerCase().includes(q) || supName.toLowerCase().includes(q) || p.categoria.toLowerCase().includes(q);
+    return matchesCompany && matchesStat && matchesPer && matchesSearch;
+  }), [payables, filterCompany, filterStatus, filterPeriod, customStartDate, customEndDate, searchQuery]);
 
-      return matchesCompany && matchesStat && matchesPer && matchesSearch;
+  const filteredRec = useMemo(() => receivables.filter(r => {
+    const matchesCompany = filterCompany === 'all' || r.empresa_id === filterCompany;
+    const matchesStat = matchesReceivableStatus(r);
+    const matchesPer = matchesPeriod(r.status === 'pago' && r.data_recebimento ? r.data_recebimento : r.vencimento);
+    const clientName = r.cliente_nome || '';
+    const q = searchQuery.toLowerCase();
+    const matchesSearch = !q || r.descricao.toLowerCase().includes(q) || clientName.toLowerCase().includes(q) || r.categoria.toLowerCase().includes(q);
+    return matchesCompany && matchesStat && matchesPer && matchesSearch;
+  }), [receivables, filterCompany, filterStatus, filterPeriod, customStartDate, customEndDate, searchQuery]);
+
+  // ─── LIVRO CAIXA REALIZADO (REGIME DE CAIXA + ZERO DUPLICIDADE) ───
+  const receivableVendaIds = useMemo(
+    () => new Set(receivables.filter(r => r.venda_id).map(r => r.venda_id as string)),
+    [receivables]
+  );
+
+  const receivablesByVendaId = useMemo(() => {
+    const map: Record<string, AccountsReceivable[]> = {};
+    receivables.forEach(r => {
+      if (r.venda_id) {
+        if (!map[r.venda_id]) map[r.venda_id] = [];
+        map[r.venda_id].push(r);
+      }
     });
-  };
+    return map;
+  }, [receivables]);
 
-  // Filtered Receivables
-  const getFilteredReceivables = () => {
-    return receivables.filter(r => {
-      const matchesCompany = filterCompany === 'all' || r.empresa_id === filterCompany;
-      const matchesStat = matchesReceivableStatus(r);
-      const matchesPer = filterByPeriod(r.status === 'pago' && r.data_recebimento ? r.data_recebimento : r.vencimento);
-      
-      const clientName = r.cliente_nome || '';
-      const matchesSearch = !searchQuery || 
-        r.descricao.toLowerCase().includes(searchQuery.toLowerCase()) || 
-        clientName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        r.categoria.toLowerCase().includes(searchQuery.toLowerCase());
-
-      return matchesCompany && matchesStat && matchesPer && matchesSearch;
-    });
-  };
-
-  // Compile Cash Flow Ledger (Paid expenses & Received revenues)
-  const getLedgerItems = () => {
-    const items: {
+  const ledgerData = useMemo(() => {
+    type RawLedgerEntry = {
       id: string;
+      sortTs: string;
       data: string;
-      tipo: 'receita' | 'despesa';
+      origem: string;
+      tipo: 'entrada' | 'saida';
       descricao: string;
       categoria: string;
-      valor: number;
+      forma_pagamento: string;
+      metodoTipo: string;
       entidade: string;
       empresa: string;
-      forma_pagamento?: string;
-    }[] = [];
+      empresa_id?: string;
+      valor: number;
+    };
 
-    // Add paid expenses
-    payables.forEach(p => {
-      if (p.status === 'pago' && p.data_pagamento) {
-        items.push({
-          id: p.id,
-          data: p.data_pagamento,
-          tipo: 'despesa',
-          descricao: p.descricao,
-          categoria: p.categoria,
-          valor: p.valor_pago || p.valor,
-          entidade: p.fornecedores?.nome_fantasia || p.fornecedores?.razao_social || 'Fornecedor',
-          empresa: p.empresas?.nome_fantasia || 'Loja',
-          forma_pagamento: p.forma_pagamento
+    const entries: RawLedgerEntry[] = [];
+
+    // 1. Vendas PDV à vista / recebimento imediato (Dinheiro / Pix) — NÃO duplica contas_receber!
+    pdvSales
+      .filter(s => s.status === 'concluida')
+      .forEach(s => {
+        const cliName = s.customers?.name || 'Consumidor Final';
+        const empName = s.empresas?.nome_fantasia || 'Loja';
+        const shortId = s.id.slice(0, 8).toUpperCase();
+        const pgts = s.pagamentos_venda || [];
+
+        pgts.forEach((p: any) => {
+          const isImmediate =
+            p.formas_pagamento?.recebimento_imediato === true ||
+            (!receivableVendaIds.has(s.id) && p.status_recebimento === 'recebido');
+          if (!isImmediate) return;
+
+          entries.push({
+            id: `pdv_${s.id}_${p.id}`,
+            sortTs: s.created_at,
+            data: extractLocalDateStr(s.created_at),
+            origem: 'PDV Balcão',
+            tipo: 'entrada',
+            descricao: `Venda Balcão #${shortId}`,
+            categoria: 'venda_balcao',
+            forma_pagamento: p.formas_pagamento?.nome || 'Dinheiro/Pix',
+            metodoTipo: p.formas_pagamento?.tipo || 'outros',
+            entidade: cliName,
+            empresa: empName,
+            empresa_id: s.empresa_id,
+            valor: Number(p.valor || 0),
+          });
         });
-      }
-    });
+      });
 
-    // Add received revenues
-    receivables.forEach(r => {
-      if (r.status === 'pago' && r.data_recebimento) {
-        items.push({
-          id: r.id,
-          data: r.data_recebimento,
-          tipo: 'receita',
+    // 2. Pedidos Loja Online pagos
+    onlineOrders
+      .filter(o => o.payment_status === 'paid' && o.order_status !== 'canceled')
+      .forEach(o => {
+        const shortId = o.id.slice(0, 8).toUpperCase();
+        entries.push({
+          id: `onl_${o.id}`,
+          sortTs: o.created_at,
+          data: extractLocalDateStr(o.created_at),
+          origem: 'Loja Online',
+          tipo: 'entrada',
+          descricao: `Pedido Online #${shortId}`,
+          categoria: 'venda_online',
+          forma_pagamento: o.payment_method || 'Online',
+          metodoTipo: 'online',
+          entidade: o.customer_name || 'Cliente Online',
+          empresa: 'Loja Online',
+          valor: Number(o.final_amount || 0),
+        });
+      });
+
+    // 3. Contas a Receber Liquidadas (Cartões conciliados, Fiados recebidos, Receitas manuais)
+    receivables
+      .filter(r => r.status === 'pago' && r.data_recebimento)
+      .forEach(r => {
+        entries.push({
+          id: `rec_${r.id}`,
+          sortTs: `${extractLocalDateStr(r.data_recebimento)}T12:00:00`,
+          data: extractLocalDateStr(r.data_recebimento),
+          origem: r.venda_id ? 'Conciliação PDV' : 'Conta Recebida',
+          tipo: 'entrada',
           descricao: r.descricao,
           categoria: r.categoria,
-          valor: r.valor_pago || r.valor,
+          forma_pagamento: r.forma_pagamento || (r.venda_id ? 'Cartão/Prazo' : 'Recebimento'),
+          metodoTipo: r.forma_pagamento?.toLowerCase() || 'outros',
           entidade: r.cliente_nome || 'Cliente Geral',
           empresa: r.empresas?.nome_fantasia || 'Loja',
-          forma_pagamento: r.forma_pagamento
+          empresa_id: r.empresa_id,
+          valor: Number(r.valor_pago ?? r.valor),
         });
-      }
+      });
+
+    // 4. Suprimentos e Sangrias da Gaveta
+    caixaMovs.forEach(m => {
+      entries.push({
+        id: `mov_${m.id}`,
+        sortTs: m.created_at,
+        data: extractLocalDateStr(m.created_at),
+        origem: m.tipo === 'suprimento' ? 'Suprimento Caixa' : 'Sangria Caixa',
+        tipo: m.tipo === 'suprimento' ? 'entrada' : 'saida',
+        descricao: m.motivo,
+        categoria: m.tipo,
+        forma_pagamento: 'Dinheiro',
+        metodoTipo: 'dinheiro',
+        entidade: m.operador_nome || 'Operador Caixa',
+        empresa: 'Frente de Caixa',
+        empresa_id: m.empresa_id,
+        valor: m.valor,
+      });
     });
 
-    return items
-      .filter(item => {
-        const matchesCompany = filterCompany === 'all' || 
-          payables.find(p => p.id === item.id)?.empresa_id === filterCompany || 
-          receivables.find(r => r.id === item.id)?.empresa_id === filterCompany;
-        const matchesSearch = !searchQuery ||
-          item.descricao.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          item.entidade.toLowerCase().includes(searchQuery.toLowerCase());
-        return matchesCompany && filterByPeriod(item.data) && matchesSearch;
-      })
-      .sort((a, b) => b.data.localeCompare(a.data));
-  };
+    // 5. Contas a Pagar Pagas
+    payables
+      .filter(p => p.status === 'pago' && p.data_pagamento)
+      .forEach(p => {
+        entries.push({
+          id: `pay_${p.id}`,
+          sortTs: `${extractLocalDateStr(p.data_pagamento)}T12:00:00`,
+          data: extractLocalDateStr(p.data_pagamento),
+          origem: 'Despesa Paga',
+          tipo: 'saida',
+          descricao: p.descricao,
+          categoria: p.categoria,
+          forma_pagamento: p.forma_pagamento || 'Pagamento',
+          metodoTipo: p.forma_pagamento?.toLowerCase() || 'outros',
+          entidade: p.fornecedores?.nome_fantasia || p.fornecedores?.razao_social || 'Fornecedor',
+          empresa: p.empresas?.nome_fantasia || 'Loja',
+          empresa_id: p.empresa_id,
+          valor: Number(p.valor_pago ?? p.valor),
+        });
+      });
 
-  const ledgerItems = getLedgerItems();
-  const filteredPay = getFilteredPayables();
-  const filteredRec = getFilteredReceivables();
+    // Filtra por empresa, período, forma de pagamento e busca
+    const filtered = entries.filter(item => {
+      if (filterCompany !== 'all' && item.empresa_id && item.empresa_id !== filterCompany) return false;
+      if (!matchesPeriod(item.data)) return false;
+      if (filterPayMethod !== 'all' && !item.metodoTipo.includes(filterPayMethod)) return false;
+      const q = searchQuery.toLowerCase();
+      if (q && !item.descricao.toLowerCase().includes(q) && !item.entidade.toLowerCase().includes(q) && !item.origem.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
 
-  // Conta Azul Executive KPI Calculations
+    // Ordena cronologicamente (ascendente) para calcular Saldo Acumulado real
+    const chronological = [...filtered].sort((a, b) => a.sortTs.localeCompare(b.sortTs));
+    let runningBalance = 0;
+    const withBalance: (RawLedgerEntry & { saldoAcumulado: number })[] = chronological.map(item => {
+      runningBalance += item.tipo === 'entrada' ? item.valor : -item.valor;
+      return { ...item, saldoAcumulado: Number(runningBalance.toFixed(2)) };
+    });
+
+    const totalEntradas = filtered.filter(i => i.tipo === 'entrada').reduce((s, i) => s + i.valor, 0);
+    const totalSaidas = filtered.filter(i => i.tipo === 'saida').reduce((s, i) => s + i.valor, 0);
+
+    return {
+      chronological: withBalance,
+      displayRows: [...withBalance]
+        .reverse()
+        .filter(i => ledgerTypeFilter === 'all' || i.tipo === ledgerTypeFilter),
+      totalEntradas,
+      totalSaidas,
+      saldoLiquido: totalEntradas - totalSaidas,
+    };
+  }, [pdvSales, onlineOrders, receivables, payables, caixaMovs, receivableVendaIds, filterCompany, filterPeriod, customStartDate, customEndDate, filterPayMethod, searchQuery, ledgerTypeFilter]);
+
+  // ─── RELATÓRIO DE VENDAS & CONCILIAÇÃO ───────────────────────────
+  const salesAnalytics = useMemo(() => {
+    const unifiedSales: (ReportSaleRow & {
+      id: string;
+      statusRaw: string;
+      conciliacaoState: 'conciliada' | 'pendente' | 'cancelada';
+      pendingReceivableIds: string[];
+      metodoTipos: string[];
+    })[] = [];
+
+    const paySummaryMap: Record<string, ReportPaymentSummaryRow> = {};
+    let brutoTotal = 0;
+    let descontosTotal = 0;
+    let liquidoTotal = 0;
+    let balcaoLiquido = 0;
+    let onlineLiquido = 0;
+    let conciliadoTotal = 0;
+    let pendenteConcilCartoes = 0;
+    let pendenteFiado = 0;
+    let taxaEstimadaTotal = 0;
+
+    // 1. Vendas PDV
+    pdvSales.forEach(s => {
+      if (filterCompany !== 'all' && s.empresa_id !== filterCompany) return;
+      if (!matchesPeriod(s.created_at)) return;
+
+      const pgts = s.pagamentos_venda || [];
+      const metodoTipos = pgts.map((p: any) => p.formas_pagamento?.tipo || 'outros');
+      if (filterPayMethod !== 'all' && !metodoTipos.includes(filterPayMethod)) return;
+
+      const cliName = s.customers?.name || 'Consumidor Final';
+      const q = searchQuery.toLowerCase();
+      const pgNames = pgts.map((p: any) => p.formas_pagamento?.nome || 'Pgto').join(', ') || 'PDV';
+      if (q && !cliName.toLowerCase().includes(q) && !pgNames.toLowerCase().includes(q) && !s.id.toLowerCase().includes(q)) {
+        return;
+      }
+
+      const linkedRecs = receivablesByVendaId[s.id] || [];
+      const pendingRecs = linkedRecs.filter(r => r.status !== 'pago' && r.status !== 'cancelado');
+
+      let concState: 'conciliada' | 'pendente' | 'cancelada' = 'conciliada';
+      let concLabel = 'Recebida / Conciliada';
+      if (s.status === 'cancelada') {
+        concState = 'cancelada';
+        concLabel = 'Cancelada';
+      } else if (pendingRecs.length > 0) {
+        concState = 'pendente';
+        concLabel = `A Conciliar (${pendingRecs.length})`;
+      }
+
+      if (s.status === 'concluida') {
+        const vBruto = Number(s.valor_total || s.valor_final || 0);
+        const vDesc = Number(s.desconto || 0);
+        const vLiq = Number(s.valor_final || 0);
+        brutoTotal += vBruto;
+        descontosTotal += vDesc;
+        liquidoTotal += vLiq;
+        balcaoLiquido += vLiq;
+
+        pgts.forEach((p: any) => {
+          const mName = p.formas_pagamento?.nome || 'Outros';
+          const mTipo = p.formas_pagamento?.tipo || 'outros';
+          const mTaxa = Number(p.formas_pagamento?.taxa || 0);
+          const pVal = Number(p.valor || 0);
+          const taxaVal = Number(((pVal * mTaxa) / 100).toFixed(2));
+
+          const isImmediate = p.formas_pagamento?.recebimento_imediato === true;
+          const isPaidLater = linkedRecs.length > 0 && pendingRecs.length === 0;
+          const isConcil = isImmediate || isPaidLater || p.status_recebimento === 'recebido';
+
+          if (!paySummaryMap[mName]) {
+            paySummaryMap[mName] = {
+              metodo: mName,
+              canal: 'PDV Balcão',
+              qtd: 0,
+              bruto: 0,
+              conciliado: 0,
+              pendente: 0,
+              taxaEstimada: 0,
+              liquido: 0,
+            };
+          }
+          paySummaryMap[mName].qtd += 1;
+          paySummaryMap[mName].bruto += pVal;
+          paySummaryMap[mName].taxaEstimada += taxaVal;
+          paySummaryMap[mName].liquido += pVal - taxaVal;
+          taxaEstimadaTotal += taxaVal;
+
+          if (isConcil) {
+            paySummaryMap[mName].conciliado += pVal;
+            conciliadoTotal += pVal;
+          } else {
+            paySummaryMap[mName].pendente += pVal;
+            if (mTipo === 'convenio' || mName.toLowerCase().includes('fiado')) {
+              pendenteFiado += pVal;
+            } else {
+              pendenteConcilCartoes += pVal;
+            }
+          }
+        });
+      }
+
+      unifiedSales.push({
+        id: s.id,
+        data: s.created_at,
+        canal: 'PDV',
+        referencia: s.id.slice(0, 8).toUpperCase(),
+        cliente: cliName,
+        pagamento: pgNames,
+        desconto: Number(s.desconto || 0),
+        valorFinal: Number(s.valor_final || 0),
+        statusConciliacao: concLabel,
+        statusRaw: s.status,
+        conciliacaoState: concState,
+        pendingReceivableIds: pendingRecs.map(r => r.id),
+        metodoTipos,
+      });
+    });
+
+    // 2. Pedidos Loja Online
+    onlineOrders.forEach(o => {
+      if (!matchesPeriod(o.created_at)) return;
+      if (filterPayMethod !== 'all' && filterPayMethod !== 'online') return;
+      const cliName = o.customer_name || 'Cliente Online';
+      const payLabel = `Online (${o.payment_method || 'Web'})`;
+      const q = searchQuery.toLowerCase();
+      if (q && !cliName.toLowerCase().includes(q) && !payLabel.toLowerCase().includes(q) && !o.id.toLowerCase().includes(q)) {
+        return;
+      }
+
+      const isCanceled = o.order_status === 'canceled' || o.payment_status === 'canceled' || o.payment_status === 'refunded';
+      const isPaid = o.payment_status === 'paid' && !isCanceled;
+      const valFinal = Number(o.final_amount || 0);
+
+      if (isPaid) {
+        brutoTotal += Number(o.total_amount || valFinal);
+        liquidoTotal += valFinal;
+        onlineLiquido += valFinal;
+        conciliadoTotal += valFinal;
+
+        if (!paySummaryMap['Loja Online']) {
+          paySummaryMap['Loja Online'] = {
+            metodo: 'Loja Online',
+            canal: 'E-commerce',
+            qtd: 0,
+            bruto: 0,
+            conciliado: 0,
+            pendente: 0,
+            taxaEstimada: 0,
+            liquido: 0,
+          };
+        }
+        paySummaryMap['Loja Online'].qtd += 1;
+        paySummaryMap['Loja Online'].bruto += valFinal;
+        paySummaryMap['Loja Online'].conciliado += valFinal;
+        paySummaryMap['Loja Online'].liquido += valFinal;
+      }
+
+      unifiedSales.push({
+        id: o.id,
+        data: o.created_at,
+        canal: 'Online',
+        referencia: o.id.slice(0, 8).toUpperCase(),
+        cliente: cliName,
+        pagamento: payLabel,
+        desconto: Math.max(0, Number(o.total_amount || 0) - valFinal),
+        valorFinal: valFinal,
+        statusConciliacao: isCanceled ? 'Cancelado' : isPaid ? 'Pago (Online)' : 'Aguardando Pgto',
+        statusRaw: o.order_status,
+        conciliacaoState: isCanceled ? 'cancelada' : isPaid ? 'conciliada' : 'pendente',
+        pendingReceivableIds: [],
+        metodoTipos: ['online'],
+      });
+    });
+
+    unifiedSales.sort((a, b) => b.data.localeCompare(a.data));
+
+    const filteredRows = unifiedSales.filter(r => {
+      if (salesChannelFilter !== 'all' && r.canal !== salesChannelFilter) return false;
+      if (salesConcilFilter !== 'all' && r.conciliacaoState !== salesConcilFilter) return false;
+      return true;
+    });
+
+    const activeSalesCount = unifiedSales.filter(s => s.conciliacaoState !== 'cancelada').length;
+
+    return {
+      rows: filteredRows,
+      allRows: unifiedSales,
+      paymentSummary: Object.values(paySummaryMap).sort((a, b) => b.bruto - a.bruto),
+      brutoTotal,
+      descontosTotal,
+      liquidoTotal,
+      balcaoLiquido,
+      onlineLiquido,
+      conciliadoTotal,
+      pendenteConcilCartoes,
+      pendenteFiado,
+      taxaEstimadaTotal,
+      activeSalesCount,
+      ticketMedio: activeSalesCount > 0 ? liquidoTotal / activeSalesCount : 0,
+    };
+  }, [pdvSales, onlineOrders, receivablesByVendaId, filterCompany, filterPeriod, customStartDate, customEndDate, filterPayMethod, searchQuery, salesChannelFilter, salesConcilFilter]);
+
+  // ─── KPIs Executivos Contas a Pagar / Receber ────────────────────
   const companyPayables = payables.filter(p => filterCompany === 'all' || p.empresa_id === filterCompany);
   const companyReceivables = receivables.filter(r => filterCompany === 'all' || r.empresa_id === filterCompany);
 
-  // Status Metrics for Payables (Global or Company)
   const pendingPayables = companyPayables.filter(p => p.status !== 'pago' && p.status !== 'cancelado');
-  const overduePayables = pendingPayables.filter(p => p.vencimento.substring(0, 10) < todayStr);
-  const dueTodayPayables = pendingPayables.filter(p => p.vencimento.substring(0, 10) === todayStr);
-  const futurePayables = pendingPayables.filter(p => p.vencimento.substring(0, 10) > todayStr && filterByPeriod(p.vencimento));
-  const paidInPeriodPayables = companyPayables.filter(p => p.status === 'pago' && p.data_pagamento && filterByPeriod(p.data_pagamento));
+  const overduePayables = pendingPayables.filter(p => extractLocalDateStr(p.vencimento) < todayStr);
+  const dueTodayPayables = pendingPayables.filter(p => extractLocalDateStr(p.vencimento) === todayStr);
+  const futurePayables = pendingPayables.filter(p => extractLocalDateStr(p.vencimento) > todayStr && matchesPeriod(p.vencimento));
+  const paidInPeriodPayables = companyPayables.filter(p => p.status === 'pago' && p.data_pagamento && matchesPeriod(p.data_pagamento));
 
   const totalOverdueVal = overduePayables.reduce((sum, p) => sum + p.valor, 0);
   const totalDueTodayVal = dueTodayPayables.reduce((sum, p) => sum + p.valor, 0);
   const totalFutureVal = futurePayables.reduce((sum, p) => sum + p.valor, 0);
-  const totalPaidVal = paidInPeriodPayables.reduce((sum, p) => sum + (p.valor_pago || p.valor), 0);
+  const totalPaidVal = paidInPeriodPayables.reduce((sum, p) => sum + (p.valor_pago ?? p.valor), 0);
   const totalPendingInPeriod = filteredPay.filter(p => p.status !== 'pago' && p.status !== 'cancelado').reduce((sum, p) => sum + p.valor, 0);
 
-  // Status Metrics for Receivables
   const pendingReceivables = companyReceivables.filter(r => r.status !== 'pago' && r.status !== 'cancelado');
-  const overdueReceivables = pendingReceivables.filter(r => r.vencimento.substring(0, 10) < todayStr);
-  const dueTodayReceivables = pendingReceivables.filter(r => r.vencimento.substring(0, 10) === todayStr);
-  const futureReceivables = pendingReceivables.filter(r => r.vencimento.substring(0, 10) > todayStr && filterByPeriod(r.vencimento));
-  const receivedInPeriod = companyReceivables.filter(r => r.status === 'pago' && r.data_recebimento && filterByPeriod(r.data_recebimento));
+  const overdueReceivables = pendingReceivables.filter(r => extractLocalDateStr(r.vencimento) < todayStr);
+  const dueTodayReceivables = pendingReceivables.filter(r => extractLocalDateStr(r.vencimento) === todayStr);
+  const futureReceivables = pendingReceivables.filter(r => extractLocalDateStr(r.vencimento) > todayStr && matchesPeriod(r.vencimento));
+  const receivedInPeriod = companyReceivables.filter(r => r.status === 'pago' && r.data_recebimento && matchesPeriod(r.data_recebimento));
 
   const totalRecOverdueVal = overdueReceivables.reduce((sum, r) => sum + r.valor, 0);
   const totalRecDueTodayVal = dueTodayReceivables.reduce((sum, r) => sum + r.valor, 0);
   const totalRecFutureVal = futureReceivables.reduce((sum, r) => sum + r.valor, 0);
-  const totalReceivedVal = receivedInPeriod.reduce((sum, r) => sum + (r.valor_pago || r.valor), 0);
+  const totalReceivedVal = receivedInPeriod.reduce((sum, r) => sum + (r.valor_pago ?? r.valor), 0);
 
-  // Cash Flow Ledger totals
-  const totalRevenuesReceived = ledgerItems.filter(i => i.tipo === 'receita').reduce((sum, i) => sum + i.valor, 0);
-  const totalExpensesPaid = ledgerItems.filter(i => i.tipo === 'despesa').reduce((sum, i) => sum + i.valor, 0);
-  const netLedgerCash = totalRevenuesReceived - totalExpensesPaid;
-  const projectedBalance = netLedgerCash + totalRecFutureVal - totalFutureVal;
+  const aReceberCartoesTotal = pendingReceivables
+    .filter(r => Boolean(r.venda_id) || r.categoria === 'venda_balcao')
+    .reduce((s, r) => s + r.valor, 0);
+  const aReceberFiadoTotal = pendingReceivables
+    .filter(r => !r.venda_id && r.categoria !== 'venda_balcao')
+    .reduce((s, r) => s + r.valor, 0);
+  const aReceberTotalHistorico = aReceberCartoesTotal + aReceberFiadoTotal;
+  const projectedBalance = ledgerData.saldoLiquido + totalRecFutureVal - totalFutureVal;
 
-  // Print Financial Report
-  const handlePrintFinancialReport = () => {
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) return;
+  // ─── Emissão de Relatório A4 / PDF ───────────────────────────────
+  const handlePrintReport = (mode: ReportMode) => {
+    const compLabel = filterCompany === 'all'
+      ? 'Todas as Unidades'
+      : companies.find(c => c.id === filterCompany)?.nome_fantasia || 'Unidade';
 
-    const periodLabel = 
-      filterPeriod === 'today' ? 'Hoje' :
-      filterPeriod === 'this_week' ? 'Esta Semana' :
-      filterPeriod === 'this_month' ? 'Este Mês' :
-      filterPeriod === 'next_month' ? 'Próximo Mês' :
-      filterPeriod === 'custom' ? `${customStartDate} até ${customEndDate}` : 'Todo o Histórico';
+    const ledgerRows: ReportLedgerRow[] = ledgerData.chronological.map(i => ({
+      data: i.data,
+      origem: i.origem,
+      descricao: i.descricao,
+      forma_pagamento: i.forma_pagamento,
+      entidade: i.entidade,
+      tipo: i.tipo,
+      valor: i.valor,
+      saldoAcumulado: i.saldoAcumulado,
+    }));
 
-    printWindow.document.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>Relatório Financeiro - Fish House</title>
-          <style>
-            body { font-family: sans-serif; margin: 30px; color: #111; font-size: 12px; }
-            h1 { font-size: 20px; margin-bottom: 4px; color: #cf9e46; }
-            .header-info { display: flex; justify-content: space-between; border-bottom: 2px solid #cf9e46; padding-bottom: 12px; margin-bottom: 20px; }
-            .kpi-row { display: flex; gap: 15px; margin-bottom: 25px; }
-            .kpi-box { flex: 1; border: 1px solid #ddd; padding: 12px; border-radius: 8px; background: #f9f9f9; }
-            .kpi-title { font-size: 10px; text-transform: uppercase; color: #666; font-weight: bold; }
-            .kpi-val { font-size: 16px; font-weight: bold; margin-top: 4px; }
-            table { width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 11px; }
-            th { background: #f0f0f0; text-align: left; padding: 8px; border-bottom: 1px solid #ccc; text-transform: uppercase; font-size: 9px; }
-            td { padding: 8px; border-bottom: 1px solid #eee; }
-            .text-right { text-align: right; }
-            .danger { color: #dc2626; font-weight: bold; }
-            .success { color: #16a34a; font-weight: bold; }
-          </style>
-        </head>
-        <body onload="window.print(); window.close();">
-          <div class="header-info">
-            <div>
-              <h1>FISH HOUSE - PEIXARIA PREMIUM</h1>
-              <p>Extrato & Posição Financeira • Período: <strong>${periodLabel}</strong></p>
-            </div>
-            <div style="text-align: right;">
-              <p>Emissão: ${new Date().toLocaleString('pt-BR')}</p>
-            </div>
-          </div>
+    const caixasRows: ReportCaixaRow[] = caixas
+      .filter(c => filterCompany === 'all' || c.empresa_id === filterCompany)
+      .filter(c => matchesPeriod(c.data_abertura))
+      .map(c => {
+        const diff = c.saldo_final !== undefined && c.esperado_dinheiro !== undefined
+          ? c.saldo_final - c.esperado_dinheiro
+          : undefined;
+        return {
+          abertura: c.data_abertura,
+          fechamento: c.data_fechamento,
+          empresa: c.empresas?.nome_fantasia || 'Loja',
+          status: c.status,
+          saldoInicial: c.saldo_inicial,
+          vendasTotais: c.total_vendas || 0,
+          suprimentos: c.suprimentos || 0,
+          sangrias: c.sangrias || 0,
+          esperadoDinheiro: c.esperado_dinheiro ?? c.saldo_inicial,
+          contado: c.saldo_final,
+          diferenca: diff,
+        };
+      });
 
-          <div class="kpi-row">
-            <div class="kpi-box">
-              <div class="kpi-title">Vencidas (Em Atraso)</div>
-              <div class="kpi-val danger">R$ ${totalOverdueVal.toFixed(2)} (${overduePayables.length})</div>
-            </div>
-            <div class="kpi-box">
-              <div class="kpi-title">Vencendo Hoje</div>
-              <div class="kpi-val" style="color: #d97706;">R$ ${totalDueTodayVal.toFixed(2)} (${dueTodayPayables.length})</div>
-            </div>
-            <div class="kpi-box">
-              <div class="kpi-title">A Vencer no Período</div>
-              <div class="kpi-val" style="color: #2563eb;">R$ ${totalFutureVal.toFixed(2)}</div>
-            </div>
-            <div class="kpi-box">
-              <div class="kpi-title">Total Pago no Período</div>
-              <div class="kpi-val danger">- R$ ${totalPaidVal.toFixed(2)}</div>
-            </div>
-            <div class="kpi-box">
-              <div class="kpi-title">Total Recebido no Período</div>
-              <div class="kpi-val success">+ R$ ${totalReceivedVal.toFixed(2)}</div>
-            </div>
-          </div>
-
-          <h3>Títulos Filtrados (${activeTab === 'payables' ? 'Contas a Pagar' : activeTab === 'receivables' ? 'Contas a Receber' : 'Fluxo de Caixa'})</h3>
-          <table>
-            <thead>
-              <tr>
-                <th>Vencimento / Data</th>
-                <th>Descrição</th>
-                <th>Categoria</th>
-                <th>Fornecedor / Cliente</th>
-                <th>Status</th>
-                <th class="text-right">Valor R$</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${(activeTab === 'payables' ? filteredPay : filteredRec).map((i: any) => `
-                <tr>
-                  <td>${new Date(i.vencimento || i.data).toLocaleDateString('pt-BR')}</td>
-                  <td>${i.descricao}</td>
-                  <td>${i.categoria}</td>
-                  <td>${i.fornecedores?.nome_fantasia || i.cliente_nome || '-'}</td>
-                  <td>${i.status}</td>
-                  <td class="text-right">R$ ${Number(i.valor).toFixed(2)}</td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </body>
-      </html>
-    `);
-    printWindow.document.close();
+    printExecutiveFinancialReport({
+      mode,
+      periodLabel: periodRange.label,
+      companyLabel: compLabel,
+      summary: {
+        faturamentoBruto: salesAnalytics.brutoTotal,
+        descontos: salesAnalytics.descontosTotal,
+        faturamentoLiquido: salesAnalytics.liquidoTotal,
+        balcaoLiquido: salesAnalytics.balcaoLiquido,
+        onlineLiquido: salesAnalytics.onlineLiquido,
+        qtdVendas: salesAnalytics.activeSalesCount,
+        ticketMedio: salesAnalytics.ticketMedio,
+        totalEntradasCaixa: ledgerData.totalEntradas,
+        totalSaidasCaixa: ledgerData.totalSaidas,
+        resultadoCaixa: ledgerData.saldoLiquido,
+        aReceberCartoesConciliar: aReceberCartoesTotal,
+        aReceberFiadoOutros: aReceberFiadoTotal,
+        aReceberTotalPendente: aReceberTotalHistorico,
+        aPagarVencidas: totalOverdueVal,
+        aPagarPeriodo: totalPendingInPeriod,
+        saldoProjetado: projectedBalance,
+      },
+      paymentSummary: salesAnalytics.paymentSummary,
+      ledgerRows,
+      salesRows: salesAnalytics.rows,
+      payablesRows: filteredPay.map(p => ({
+        vencimento: p.vencimento,
+        dataBaixa: p.data_pagamento,
+        descricao: p.descricao,
+        categoria: p.categoria,
+        entidade: p.fornecedores?.nome_fantasia || p.fornecedores?.razao_social || '-',
+        status: p.status,
+        valor: p.valor_pago ?? p.valor,
+      })),
+      receivablesRows: filteredRec.map(r => ({
+        vencimento: r.vencimento,
+        dataBaixa: r.data_recebimento,
+        descricao: r.descricao,
+        categoria: r.categoria,
+        entidade: r.cliente_nome || 'Cliente Geral',
+        status: r.status,
+        valor: r.valor_pago ?? r.valor,
+      })),
+      caixasRows,
+    });
   };
 
+  // ─── Exportação CSV da aba atual ─────────────────────────────────
+  const handleExportCurrentTabCSV = () => {
+    const suffix = `${periodRange.startDate}_a_${periodRange.endDate}`;
+    if (activeTab === 'ledger') {
+      exportToCSV(
+        `livro-caixa-${suffix}.csv`,
+        ['Data', 'Origem', 'Tipo', 'Descrição', 'Forma Pgto', 'Cliente/Fornecedor', 'Valor (R$)', 'Saldo Acumulado (R$)'],
+        ledgerData.chronological.map(i => [
+          formatDateBR(i.data),
+          i.origem,
+          i.tipo === 'entrada' ? 'Entrada' : 'Saída',
+          i.descricao,
+          i.forma_pagamento,
+          i.entidade,
+          (i.tipo === 'entrada' ? i.valor : -i.valor).toFixed(2).replace('.', ','),
+          i.saldoAcumulado.toFixed(2).replace('.', ','),
+        ])
+      );
+    } else if (activeTab === 'sales') {
+      exportToCSV(
+        `vendas-conciliacao-${suffix}.csv`,
+        ['Data/Hora', 'Canal', 'Referência', 'Cliente', 'Forma Pagamento', 'Desconto (R$)', 'Valor Final (R$)', 'Conciliação'],
+        salesAnalytics.rows.map(s => [
+          formatDateTimeBR(s.data),
+          s.canal,
+          s.referencia,
+          s.cliente,
+          s.pagamento,
+          s.desconto.toFixed(2).replace('.', ','),
+          s.valorFinal.toFixed(2).replace('.', ','),
+          s.statusConciliacao,
+        ])
+      );
+    } else if (activeTab === 'payables') {
+      exportToCSV(
+        `contas-pagar-${suffix}.csv`,
+        ['Vencimento', 'Data Pagamento', 'Descrição', 'Categoria', 'Fornecedor', 'Situação', 'Valor (R$)'],
+        filteredPay.map(p => [
+          formatDateBR(p.vencimento),
+          p.data_pagamento ? formatDateBR(p.data_pagamento) : '',
+          p.descricao,
+          p.categoria,
+          p.fornecedores?.nome_fantasia || p.fornecedores?.razao_social || '',
+          p.status,
+          (p.valor_pago ?? p.valor).toFixed(2).replace('.', ','),
+        ])
+      );
+    } else if (activeTab === 'receivables') {
+      exportToCSV(
+        `contas-receber-${suffix}.csv`,
+        ['Vencimento', 'Data Recebimento', 'Descrição', 'Categoria', 'Cliente', 'Situação', 'Valor (R$)'],
+        filteredRec.map(r => [
+          formatDateBR(r.vencimento),
+          r.data_recebimento ? formatDateBR(r.data_recebimento) : '',
+          r.descricao,
+          r.categoria,
+          r.cliente_nome || '',
+          r.status,
+          (r.valor_pago ?? r.valor).toFixed(2).replace('.', ','),
+        ])
+      );
+    } else if (activeTab === 'caixas') {
+      exportToCSV(
+        `turnos-caixa-${suffix}.csv`,
+        ['Abertura', 'Fechamento', 'Status', 'Fundo Inicial', 'Vendas Totais', 'Suprimentos', 'Sangrias', 'Esperado Dinheiro', 'Contado', 'Diferença'],
+        caixas.map(c => {
+          const diff = c.saldo_final !== undefined && c.esperado_dinheiro !== undefined ? c.saldo_final - c.esperado_dinheiro : undefined;
+          return [
+            formatDateTimeBR(c.data_abertura),
+            c.data_fechamento ? formatDateTimeBR(c.data_fechamento) : '',
+            c.status,
+            c.saldo_inicial.toFixed(2).replace('.', ','),
+            (c.total_vendas || 0).toFixed(2).replace('.', ','),
+            (c.suprimentos || 0).toFixed(2).replace('.', ','),
+            (c.sangrias || 0).toFixed(2).replace('.', ','),
+            (c.esperado_dinheiro ?? c.saldo_inicial).toFixed(2).replace('.', ','),
+            c.saldo_final !== undefined ? c.saldo_final.toFixed(2).replace('.', ',') : '',
+            diff !== undefined ? diff.toFixed(2).replace('.', ',') : '',
+          ];
+        })
+      );
+    } else {
+      handlePrintReport('complete');
+    }
+  };
+
+  const pendingFilteredReceivableIds = filteredRec
+    .filter(r => r.status !== 'pago' && r.status !== 'cancelado')
+    .map(r => r.id);
+
+  const pendingSalesReceivableIds: string[] = Array.from(
+    new Set<string>(salesAnalytics.rows.flatMap(r => r.pendingReceivableIds))
+  );
+
   return (
-    <div className="p-4 md:p-8 space-y-8 min-h-screen bg-ink-950 text-white">
-      
+    <div className="p-4 md:p-8 space-y-6 min-h-screen bg-ink-950 text-white">
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-display font-bold text-white flex items-center gap-3">
-            <DollarSign className="text-gold-500 w-8 h-8" /> Gestão Financeira
+            <DollarSign className="text-gold-500 w-8 h-8" /> Gestão Financeira & Relatórios
           </h1>
-          <p className="text-gray-400 mt-1">Fluxo de caixa integrado, centro de custos, caixas e contas a pagar/receber.</p>
+          <p className="text-gray-400 mt-1 text-sm">
+            Livro caixa realizado, relatório de vendas, conciliação de cartões, turnos e contas a pagar/receber.
+          </p>
         </div>
 
-        {/* Tab Buttons & Print Action */}
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex flex-wrap bg-white/5 p-1 rounded-2xl border border-white/5">
-            {[
-              { id: 'payables', label: 'A Pagar', icon: ArrowDownRight, badge: overduePayables.length > 0 ? `${overduePayables.length} vencidas` : undefined, badgeColor: 'bg-red-500 text-white' },
-              { id: 'receivables', label: 'A Receber', icon: ArrowUpRight },
-              { id: 'recorrentes', label: 'Despesas Recorrentes', icon: Repeat, badge: 'Fixas', badgeColor: 'bg-gold-500/20 text-gold-400' },
-              { id: 'ledger', label: 'Fluxo de Caixa', icon: TrendingUp },
-              { id: 'caixas', label: 'Turnos de Caixa', icon: Calculator },
-              { id: 'fiscal', label: 'Painel Fiscal', icon: FileText }
-            ].map(tab => (
+        {/* Report & Export Actions */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            onClick={() => handlePrintReport('complete')}
+            className="bg-gold-500 hover:bg-gold-600 text-ink-950 font-black px-4 py-2.5 rounded-2xl text-xs uppercase tracking-wider transition-all flex items-center gap-2 shadow-lg shadow-gold-500/15 cursor-pointer"
+            title="Gerar Relatório Gerencial Completo (DRE + Livro Caixa + Vendas + Contas) em PDF/Impressão"
+          >
+            <Printer className="w-4 h-4" /> Relatório Completo (PDF)
+          </button>
+
+          {activeTab !== 'recorrentes' && activeTab !== 'fiscal' && (
+            <>
               <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id as any)}
-                className={`px-3.5 py-2 font-bold rounded-xl text-xs md:text-sm transition-all flex items-center gap-2 ${
-                  activeTab === tab.id 
-                  ? 'bg-gold-500 text-ink-950 shadow-lg shadow-gold-500/10' 
-                  : 'text-gray-400 hover:text-white'
-                }`}
+                onClick={() => handlePrintReport(activeTab as ReportMode)}
+                className="bg-white/5 hover:bg-white/10 text-gray-200 border border-white/10 px-3.5 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer"
+                title="Imprimir somente os dados desta aba"
               >
-                <tab.icon className="w-4 h-4" /> {tab.label}
-                {tab.badge && (
-                  <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${tab.badgeColor}`}>
-                    {tab.badge}
-                  </span>
-                )}
+                <FileText className="w-4 h-4 text-gold-400" /> Imprimir Aba
               </button>
-            ))}
-          </div>
+              <button
+                onClick={handleExportCurrentTabCSV}
+                className="bg-white/5 hover:bg-white/10 text-gray-200 border border-white/10 px-3.5 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer"
+                title="Exportar planilha CSV compatível com Excel"
+              >
+                <Download className="w-4 h-4 text-emerald-400" /> Excel (CSV)
+              </button>
+            </>
+          )}
 
           <button
-            onClick={handlePrintFinancialReport}
-            className="bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white border border-white/10 px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 shrink-0"
-            title="Imprimir Extrato / Relatório Financeiro"
+            onClick={fetchFinancialRecords}
+            disabled={loading}
+            className="bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 p-2.5 rounded-2xl transition-all cursor-pointer"
+            title="Atualizar dados"
           >
-            <Printer className="w-4 h-4 text-gold-500" /> Imprimir Relatório
+            <RefreshCcw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
         </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex flex-wrap bg-white/5 p-1.5 rounded-2xl border border-white/5 gap-1">
+        {[
+          { id: 'ledger', label: 'Livro Caixa', icon: BookOpen },
+          {
+            id: 'sales',
+            label: 'Vendas & Conciliação',
+            icon: CreditCard,
+            badge: pendingSalesReceivableIds.length > 0 ? `${pendingSalesReceivableIds.length} pend.` : undefined,
+            badgeColor: 'bg-amber-500/20 text-amber-300',
+          },
+          {
+            id: 'payables',
+            label: 'A Pagar',
+            icon: ArrowDownRight,
+            badge: overduePayables.length > 0 ? `${overduePayables.length} vencidas` : undefined,
+            badgeColor: 'bg-red-500 text-white',
+          },
+          {
+            id: 'receivables',
+            label: 'A Receber',
+            icon: ArrowUpRight,
+            badge: pendingReceivables.length > 0 ? `${pendingReceivables.length}` : undefined,
+            badgeColor: 'bg-blue-500/20 text-blue-300',
+          },
+          { id: 'recorrentes', label: 'Despesas Fixas', icon: Repeat },
+          { id: 'caixas', label: 'Turnos de Caixa', icon: Calculator },
+          { id: 'fiscal', label: 'Painel Fiscal', icon: FileText },
+        ].map(tab => (
+          <button
+            key={tab.id}
+            onClick={() => setActiveTab(tab.id as FinancialTab)}
+            className={`px-3.5 py-2 font-bold rounded-xl text-xs md:text-sm transition-all flex items-center gap-2 cursor-pointer ${
+              activeTab === tab.id
+                ? 'bg-gold-500 text-ink-950 shadow-lg shadow-gold-500/10'
+                : 'text-gray-400 hover:text-white'
+            }`}
+          >
+            <tab.icon className="w-4 h-4" /> {tab.label}
+            {tab.badge && (
+              <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${
+                activeTab === tab.id ? 'bg-ink-950/20 text-ink-950' : tab.badgeColor
+              }`}>
+                {tab.badge}
+              </span>
+            )}
+          </button>
+        ))}
       </div>
 
       {/* Notifications banner */}
@@ -1022,9 +1554,9 @@ export default function AdminFinancial() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
             className={`p-4 rounded-2xl border text-sm font-bold flex items-center gap-3 ${
-              notification.type === 'success' 
-              ? 'bg-green-500/10 border-green-500/30 text-green-400' 
-              : 'bg-red-500/10 border-red-500/30 text-red-400'
+              notification.type === 'success'
+                ? 'bg-green-500/10 border-green-500/30 text-green-400'
+                : 'bg-red-500/10 border-red-500/30 text-red-400'
             }`}
           >
             {notification.type === 'success' ? <CheckCircle2 className="w-5 h-5" /> : <AlertTriangle className="w-5 h-5" />}
@@ -1033,91 +1565,32 @@ export default function AdminFinancial() {
         )}
       </AnimatePresence>
 
-      {/* ADVANCED CONTA AZUL CONTROLS BAR */}
+      {/* FILTROS AVANÇADOS UNIFICADOS */}
       <div className="bg-ink-900 border border-white/10 p-5 rounded-3xl space-y-4 shadow-xl">
-        {/* Row 1: Quick Status Filter Pills */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/5 pb-4">
-          <span className="text-[10px] text-gray-500 uppercase font-black tracking-widest flex items-center gap-1.5">
-            <Filter className="w-3 h-3 text-gold-500" /> Situação dos Títulos:
-          </span>
-
-          <div className="flex flex-wrap gap-2">
-            {[
-              { id: 'all', label: 'Todas', count: activeTab === 'receivables' ? companyReceivables.length : companyPayables.length, color: 'hover:border-white/30' },
-              { 
-                id: 'vencidas', 
-                label: 'Vencidas (Em Atraso)', 
-                count: activeTab === 'receivables' ? overdueReceivables.length : overduePayables.length, 
-                amount: activeTab === 'receivables' ? totalRecOverdueVal : totalOverdueVal,
-                badgeBg: 'bg-red-500/20 text-red-400 border border-red-500/30' 
-              },
-              { 
-                id: 'vence_hoje', 
-                label: 'Vence Hoje', 
-                count: activeTab === 'receivables' ? dueTodayReceivables.length : dueTodayPayables.length,
-                amount: activeTab === 'receivables' ? totalRecDueTodayVal : totalDueTodayVal,
-                badgeBg: 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30' 
-              },
-              { 
-                id: 'a_vencer', 
-                label: 'A Vencer', 
-                count: activeTab === 'receivables' ? futureReceivables.length : futurePayables.length,
-                badgeBg: 'bg-blue-500/20 text-blue-400 border border-blue-500/30' 
-              },
-              { 
-                id: 'pago', 
-                label: activeTab === 'receivables' ? 'Recebidas' : 'Pagas', 
-                count: activeTab === 'receivables' ? receivedInPeriod.length : paidInPeriodPayables.length,
-                badgeBg: 'bg-green-500/20 text-green-400 border border-green-500/30' 
-              }
-            ].map(p => {
-              const isSelected = filterStatus === p.id;
-              return (
-                <button
-                  key={p.id}
-                  onClick={() => setFilterStatus(p.id as any)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border ${
-                    isSelected 
-                      ? 'bg-white/15 border-gold-500 text-white shadow-sm' 
-                      : 'bg-ink-950 border-white/5 text-gray-400 hover:text-white'
-                  }`}
-                >
-                  <span>{p.label}</span>
-                  <span className={`text-[10px] font-black px-1.5 py-0.2 rounded-md ${p.badgeBg || 'bg-white/10 text-gray-300'}`}>
-                    {p.count}
-                  </span>
-                  {p.amount && p.amount > 0 && isSelected && (
-                    <span className="text-[10px] font-mono font-bold text-gold-400 ml-1">
-                      (R$ {p.amount.toFixed(2)})
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Row 2: Period Filter Pills + Search & Company */}
+        {/* Linha 1: Período */}
         <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-          {/* Period Pills */}
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[10px] text-gray-500 uppercase font-black tracking-widest mr-1">
               Período:
             </span>
             {[
               { id: 'today', label: 'Hoje' },
+              { id: 'yesterday', label: 'Ontem' },
               { id: 'this_week', label: 'Esta Semana' },
               { id: 'this_month', label: 'Este Mês' },
-              { id: 'next_month', label: 'Próximo Mês' },
+              { id: 'last_month', label: 'Mês Passado' },
+              { id: 'next_month', label: 'Próx. Mês' },
+              { id: 'last_30_days', label: '30 Dias' },
+              { id: 'this_year', label: 'Este Ano' },
               { id: 'all', label: 'Tudo' },
-              { id: 'custom', label: 'Personalizado' }
+              { id: 'custom', label: 'Personalizado' },
             ].map(period => (
               <button
                 key={period.id}
-                onClick={() => setFilterPeriod(period.id as any)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  filterPeriod === period.id 
-                    ? 'bg-gold-500/20 text-gold-400 border border-gold-500/30' 
+                onClick={() => setFilterPeriod(period.id as PeriodPreset)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  filterPeriod === period.id
+                    ? 'bg-gold-500/20 text-gold-400 border border-gold-500/30'
                     : 'bg-ink-950 border border-white/5 text-gray-400 hover:text-white'
                 }`}
               >
@@ -1126,7 +1599,6 @@ export default function AdminFinancial() {
             ))}
           </div>
 
-          {/* Custom Date Inputs if Custom is selected */}
           {filterPeriod === 'custom' && (
             <div className="flex items-center gap-2 bg-ink-950 p-1.5 rounded-2xl border border-white/10">
               <input
@@ -1146,22 +1618,73 @@ export default function AdminFinancial() {
               />
             </div>
           )}
+        </div>
 
-          {/* Search and Company Selector */}
-          <div className="flex items-center gap-3 w-full lg:w-auto">
-            {/* Search Input */}
-            <div className="relative flex-1 sm:w-56">
+        {/* Linha 2: Situação (quando em Pagar/Receber) + Forma de Pagamento + Busca + Empresa */}
+        <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 pt-3 border-t border-white/5">
+          {(activeTab === 'payables' || activeTab === 'receivables') ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] text-gray-500 uppercase font-black tracking-widest flex items-center gap-1 mr-1">
+                <Filter className="w-3 h-3 text-gold-500" /> Situação:
+              </span>
+              {[
+                { id: 'all', label: 'Todas', count: activeTab === 'receivables' ? companyReceivables.length : companyPayables.length },
+                { id: 'vencidas', label: 'Vencidas', count: activeTab === 'receivables' ? overdueReceivables.length : overduePayables.length, badgeBg: 'bg-red-500/20 text-red-400' },
+                { id: 'vence_hoje', label: 'Vence Hoje', count: activeTab === 'receivables' ? dueTodayReceivables.length : dueTodayPayables.length, badgeBg: 'bg-yellow-500/20 text-yellow-400' },
+                { id: 'a_vencer', label: 'A Vencer', count: activeTab === 'receivables' ? futureReceivables.length : futurePayables.length, badgeBg: 'bg-blue-500/20 text-blue-400' },
+                { id: 'pago', label: activeTab === 'receivables' ? 'Recebidas' : 'Pagas', count: activeTab === 'receivables' ? receivedInPeriod.length : paidInPeriodPayables.length, badgeBg: 'bg-green-500/20 text-green-400' },
+              ].map(p => (
+                <button
+                  key={p.id}
+                  onClick={() => setFilterStatus(p.id as any)}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border cursor-pointer ${
+                    filterStatus === p.id
+                      ? 'bg-white/15 border-gold-500 text-white'
+                      : 'bg-ink-950 border-white/5 text-gray-400 hover:text-white'
+                  }`}
+                >
+                  <span>{p.label}</span>
+                  <span className={`text-[10px] font-black px-1.5 rounded-md ${p.badgeBg || 'bg-white/10 text-gray-300'}`}>
+                    {p.count}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] text-gray-500 uppercase font-black tracking-widest flex items-center gap-1">
+                <CreditCard className="w-3 h-3 text-gold-500" /> Forma Pgto:
+              </span>
+              <select
+                value={filterPayMethod}
+                onChange={e => setFilterPayMethod(e.target.value)}
+                className="bg-ink-950 border border-white/10 rounded-xl px-3 py-1.5 text-xs font-bold text-white focus:outline-none cursor-pointer"
+                style={{ colorScheme: 'dark' }}
+              >
+                <option value="all">Todas as Formas</option>
+                <option value="dinheiro">Dinheiro</option>
+                <option value="pix">Pix</option>
+                <option value="debito">Cartão Débito</option>
+                <option value="credito">Cartão Crédito</option>
+                <option value="vale_refeicao">Vale Alimentação / Refeição</option>
+                <option value="convenio">Convênio / Fiado</option>
+                <option value="online">Loja Online</option>
+              </select>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 sm:w-64">
               <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-500" />
               <input
                 type="text"
-                placeholder="Buscar descrição, fornecedor..."
+                placeholder="Buscar descrição, cliente, fornecedor..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
                 className="w-full bg-ink-950 border border-white/10 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder:text-gray-600 focus:outline-none focus:border-gold-500"
               />
             </div>
 
-            {/* Company Select */}
             <select
               value={filterCompany}
               onChange={e => setFilterCompany(e.target.value)}
@@ -1179,174 +1702,152 @@ export default function AdminFinancial() {
 
       {loading ? (
         <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-4 animate-pulse">
-          {Array(6).fill(0).map((_, i) => (
-            <div key={i} className="h-28 bg-white/5 rounded-3xl" />
-          ))}
+          {Array(6).fill(0).map((_, i) => <div key={i} className="h-28 bg-white/5 rounded-3xl" />)}
         </div>
       ) : (
         <div className="space-y-8">
-          
-          {/* CONTA AZUL EXECUTIVE KPI CARDS */}
+          {/* EXECUTIVE KPI CARDS */}
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-            {/* Card 1: Total Pendente no Período */}
-            <div className="bg-ink-900 border border-white/10 rounded-3xl p-5 shadow-xl relative overflow-hidden">
-              <div className="flex justify-between items-center mb-2">
-                <span className="text-[9px] text-gray-500 uppercase font-black tracking-widest">
-                  {activeTab === 'receivables' ? 'A Receber no Período' : 'A Pagar no Período'}
-                </span>
-                <Clock className="w-4 h-4 text-gray-400" />
+            <div className="bg-ink-900 border border-gold-500/20 rounded-3xl p-4 shadow-xl">
+              <div className="flex justify-between items-center mb-1.5">
+                <span className="text-[9px] text-gold-400 uppercase font-black tracking-widest">Faturado ({periodRange.label})</span>
+                <DollarSign className="w-4 h-4 text-gold-400" />
               </div>
-              <p className="text-xl font-black text-white font-mono mt-1">
-                R$ {(activeTab === 'receivables' ? totalRecFutureVal + totalRecDueTodayVal : totalPendingInPeriod).toFixed(2)}
+              <p className="text-lg font-black text-white font-mono tabular-nums">{formatBRL(salesAnalytics.liquidoTotal)}</p>
+              <p className="text-[10px] text-gray-400 font-bold mt-1">{salesAnalytics.activeSalesCount} venda(s) concluída(s)</p>
+            </div>
+
+            <div className="bg-ink-900 border border-emerald-500/20 rounded-3xl p-4 shadow-xl">
+              <div className="flex justify-between items-center mb-1.5">
+                <span className="text-[9px] text-emerald-400 uppercase font-black tracking-widest">Entradas Caixa</span>
+                <CheckCircle className="w-4 h-4 text-emerald-400" />
+              </div>
+              <p className="text-lg font-black text-emerald-400 font-mono tabular-nums">{formatBRL(ledgerData.totalEntradas)}</p>
+              <p className="text-[10px] text-gray-400 font-bold mt-1">Efetivamente recebido</p>
+            </div>
+
+            <div className="bg-ink-900 border border-red-500/20 rounded-3xl p-4 shadow-xl">
+              <div className="flex justify-between items-center mb-1.5">
+                <span className="text-[9px] text-red-400 uppercase font-black tracking-widest">Saídas Caixa</span>
+                <ArrowDownRight className="w-4 h-4 text-red-400" />
+              </div>
+              <p className="text-lg font-black text-red-400 font-mono tabular-nums">{formatBRL(ledgerData.totalSaidas)}</p>
+              <p className="text-[10px] text-gray-400 font-bold mt-1">Despesas pagas + sangrias</p>
+            </div>
+
+            <div className="bg-ink-900 border border-white/10 rounded-3xl p-4 shadow-xl">
+              <div className="flex justify-between items-center mb-1.5">
+                <span className="text-[9px] text-gray-400 uppercase font-black tracking-widest">Saldo Realizado</span>
+                <TrendingUp className="w-4 h-4 text-gold-400" />
+              </div>
+              <p className={`text-lg font-black font-mono tabular-nums ${ledgerData.saldoLiquido >= 0 ? 'text-white' : 'text-red-400'}`}>
+                {formatBRL(ledgerData.saldoLiquido)}
               </p>
-              <p className="text-[10px] text-gray-400 font-bold mt-1.5">
-                {activeTab === 'receivables' ? pendingReceivables.length : filteredPay.filter(p=>p.status==='pendente').length} título(s) pendente(s)
+              <p className="text-[10px] text-gray-400 font-bold mt-1">Entradas - Saídas no período</p>
+            </div>
+
+            <div className="bg-ink-900 border border-amber-500/20 rounded-3xl p-4 shadow-xl">
+              <div className="flex justify-between items-center mb-1.5">
+                <span className="text-[9px] text-amber-400 uppercase font-black tracking-widest">A Receber Aberto</span>
+                <Clock className="w-4 h-4 text-amber-400" />
+              </div>
+              <p className="text-lg font-black text-amber-400 font-mono tabular-nums">{formatBRL(aReceberTotalHistorico)}</p>
+              <p className="text-[10px] text-gray-400 font-bold mt-1">
+                Cartão: {formatBRL(aReceberCartoesTotal)}
               </p>
             </div>
 
-            {/* Card 2: Vencidas (Alerta Crítico) */}
-            <div className={`border rounded-3xl p-5 shadow-xl relative overflow-hidden transition-all ${
-              (activeTab === 'receivables' ? overdueReceivables.length : overduePayables.length) > 0
-                ? 'bg-red-500/10 border-red-500/30'
-                : 'bg-ink-900 border-white/10'
-            }`}>
-              <div className="flex justify-between items-center mb-2">
-                <span className="text-[9px] text-red-400 uppercase font-black tracking-widest">
-                  Vencidas (Em Atraso)
-                </span>
+            <div className={`border rounded-3xl p-4 shadow-xl ${overduePayables.length > 0 ? 'bg-red-500/10 border-red-500/30' : 'bg-ink-900 border-white/10'}`}>
+              <div className="flex justify-between items-center mb-1.5">
+                <span className="text-[9px] text-red-400 uppercase font-black tracking-widest">Pagar Vencidas</span>
                 <AlertTriangle className="w-4 h-4 text-red-400" />
               </div>
-              <p className="text-xl font-black text-red-400 font-mono mt-1">
-                R$ {(activeTab === 'receivables' ? totalRecOverdueVal : totalOverdueVal).toFixed(2)}
-              </p>
-              <p className="text-[10px] text-red-300 font-bold mt-1.5">
-                {activeTab === 'receivables' ? overdueReceivables.length : overduePayables.length} título(s) atrasado(s)
-              </p>
-            </div>
-
-            {/* Card 3: Vencendo Hoje */}
-            <div className={`border rounded-3xl p-5 shadow-xl relative overflow-hidden transition-all ${
-              (activeTab === 'receivables' ? dueTodayReceivables.length : dueTodayPayables.length) > 0
-                ? 'bg-yellow-500/10 border-yellow-500/30'
-                : 'bg-ink-900 border-white/10'
-            }`}>
-              <div className="flex justify-between items-center mb-2">
-                <span className="text-[9px] text-yellow-400 uppercase font-black tracking-widest">
-                  Vence Hoje
-                </span>
-                <Bell className="w-4 h-4 text-yellow-400" />
-              </div>
-              <p className="text-xl font-black text-yellow-400 font-mono mt-1">
-                R$ {(activeTab === 'receivables' ? totalRecDueTodayVal : totalDueTodayVal).toFixed(2)}
-              </p>
-              <p className="text-[10px] text-yellow-300 font-bold mt-1.5">
-                {activeTab === 'receivables' ? dueTodayReceivables.length : dueTodayPayables.length} título(s) hoje
-              </p>
-            </div>
-
-            {/* Card 4: A Vencer Futuro */}
-            <div className="bg-ink-900 border border-white/10 rounded-3xl p-5 shadow-xl relative overflow-hidden">
-              <div className="flex justify-between items-center mb-2">
-                <span className="text-[9px] text-blue-400 uppercase font-black tracking-widest">
-                  A Vencer Futuro
-                </span>
-                <CalendarDays className="w-4 h-4 text-blue-400" />
-              </div>
-              <p className="text-xl font-black text-blue-400 font-mono mt-1">
-                R$ {(activeTab === 'receivables' ? totalRecFutureVal : totalFutureVal).toFixed(2)}
-              </p>
-              <p className="text-[10px] text-gray-400 font-bold mt-1.5">
-                {activeTab === 'receivables' ? futureReceivables.length : futurePayables.length} título(s) programado(s)
-              </p>
-            </div>
-
-            {/* Card 5: Realizado no Período */}
-            <div className="bg-ink-900 border border-white/10 rounded-3xl p-5 shadow-xl relative overflow-hidden">
-              <div className="flex justify-between items-center mb-2">
-                <span className="text-[9px] text-green-400 uppercase font-black tracking-widest">
-                  {activeTab === 'receivables' ? 'Recebido no Período' : 'Pago no Período'}
-                </span>
-                <CheckCircle className="w-4 h-4 text-green-400" />
-              </div>
-              <p className="text-xl font-black text-green-400 font-mono mt-1">
-                R$ {(activeTab === 'receivables' ? totalReceivedVal : totalPaidVal).toFixed(2)}
-              </p>
-              <p className="text-[10px] text-gray-400 font-bold mt-1.5">
-                {activeTab === 'receivables' ? receivedInPeriod.length : paidInPeriodPayables.length} baixado(s)
-              </p>
-            </div>
-
-            {/* Card 6: Saldo Líquido Previsto */}
-            <div className="bg-ink-900 border border-gold-500/20 rounded-3xl p-5 shadow-xl relative overflow-hidden bg-gold-500/5">
-              <div className="flex justify-between items-center mb-2">
-                <span className="text-[9px] text-gold-400 uppercase font-black tracking-widest">
-                  Saldo Líquido Previsto
-                </span>
-                <DollarSign className="w-4 h-4 text-gold-500" />
-              </div>
-              <p className={`text-xl font-black font-mono mt-1 ${projectedBalance >= 0 ? 'text-gold-400' : 'text-red-400'}`}>
-                R$ {projectedBalance.toFixed(2)}
-              </p>
-              <p className="text-[10px] text-gray-400 font-bold mt-1.5">
-                Fluxo realizado: R$ {netLedgerCash.toFixed(2)}
-              </p>
+              <p className="text-lg font-black text-red-400 font-mono tabular-nums">{formatBRL(totalOverdueVal)}</p>
+              <p className="text-[10px] text-red-300 font-bold mt-1">{overduePayables.length} título(s) em atraso</p>
             </div>
           </div>
 
-          {/* TAB 1: LEDGER */}
+          {/* TAB: LIVRO CAIXA / FLUXO CONSOLIDADO */}
           {activeTab === 'ledger' && (
             <div className="bg-ink-900 border border-white/10 rounded-3xl p-6 shadow-xl space-y-6">
-              <h3 className="text-lg font-display font-bold text-white border-b border-white/5 pb-4 flex items-center gap-2">
-                <FileText className="text-gold-500 w-5 h-5" /> Razão Financeiro (Fluxo Consolidado)
-              </h3>
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/5 pb-4">
+                <div>
+                  <h3 className="text-lg font-display font-bold text-white flex items-center gap-2">
+                    <BookOpen className="text-gold-500 w-5 h-5" /> Livro Caixa & Fluxo Consolidado ({periodRange.label})
+                  </h3>
+                  <p className="text-xs text-gray-400 mt-0.5">
+                    Movimentação financeira real: Dinheiro/Pix do PDV, Loja Online, Conciliações recebidas, Suprimentos, Sangrias e Despesas Pagas (sem duplicidade).
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {[
+                    { id: 'all', label: 'Tudo' },
+                    { id: 'entrada', label: 'Entradas (+)' },
+                    { id: 'saida', label: 'Saídas (-)' },
+                  ].map(t => (
+                    <button
+                      key={t.id}
+                      onClick={() => setLedgerTypeFilter(t.id as any)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                        ledgerTypeFilter === t.id
+                          ? 'bg-gold-500 text-ink-950'
+                          : 'bg-ink-950 border border-white/10 text-gray-400 hover:text-white'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-white/5 text-gray-400 text-xs font-bold uppercase tracking-wider">
-                      <th className="py-3.5 px-4">Data Pagamento/Rec</th>
-                      <th className="py-3.5 px-4">Empresa</th>
-                      <th className="py-3.5 px-4">Tipo</th>
+                      <th className="py-3.5 px-4">Data</th>
+                      <th className="py-3.5 px-4">Origem</th>
                       <th className="py-3.5 px-4">Descrição</th>
-                      <th className="py-3.5 px-4">Categoria</th>
-                      <th className="py-3.5 px-4">Cliente/Fornecedor</th>
+                      <th className="py-3.5 px-4">Forma Pgto</th>
+                      <th className="py-3.5 px-4">Cliente / Fornecedor</th>
                       <th className="py-3.5 px-4 text-right">Valor</th>
+                      <th className="py-3.5 px-4 text-right">Saldo Acumulado</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5 text-xs text-gray-300">
-                    {ledgerItems.length === 0 ? (
+                    {ledgerData.displayRows.length === 0 ? (
                       <tr>
                         <td colSpan={7} className="py-12 text-center text-gray-500 italic">
-                          Nenhum lançamento liquidado no período filtrado.
+                          Nenhum lançamento realizado no período filtrado.
                         </td>
                       </tr>
                     ) : (
-                      ledgerItems.map(item => (
+                      ledgerData.displayRows.map(item => (
                         <tr key={item.id} className="hover:bg-white/5 transition-colors">
-                          <td className="py-3 px-4 font-bold text-gray-500">
-                            {new Date(item.data).toLocaleDateString('pt-BR')}
+                          <td className="py-3 px-4 font-bold text-gray-400 whitespace-nowrap">
+                            {formatDateBR(item.data)}
                           </td>
-                          <td className="py-3 px-4 font-bold text-white">{item.empresa}</td>
                           <td className="py-3 px-4">
-                            <span className={`px-2 py-0.5 rounded-full font-black text-[9px] uppercase ${
-                              item.tipo === 'receita' 
-                              ? 'bg-green-500/10 text-green-400 border border-green-500/20' 
-                              : 'bg-red-500/10 text-red-400 border border-red-500/20'
+                            <span className={`px-2 py-0.5 rounded-full font-black text-[9px] uppercase whitespace-nowrap ${
+                              item.tipo === 'entrada'
+                                ? 'bg-green-500/10 text-green-400 border border-green-500/20'
+                                : 'bg-red-500/10 text-red-400 border border-red-500/20'
                             }`}>
-                              {item.tipo}
+                              {item.origem}
                             </span>
                           </td>
                           <td className="py-3 px-4 font-bold text-white">{item.descricao}</td>
-                          <td className="py-3 px-4">
-                            <span className="px-2.5 py-1 bg-white/5 border border-white/5 text-gray-400 rounded-full text-[10px] font-bold">
-                              {item.categoria}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 font-medium text-gray-400">{item.entidade}</td>
-                          <td className={`py-3 px-4 text-right font-black text-sm ${
-                            item.tipo === 'receita' ? 'text-green-400' : 'text-red-400'
+                          <td className="py-3 px-4 text-gray-300">{item.forma_pagamento}</td>
+                          <td className="py-3 px-4 text-gray-400">{item.entidade}</td>
+                          <td className={`py-3 px-4 text-right font-black text-sm font-mono tabular-nums whitespace-nowrap ${
+                            item.tipo === 'entrada' ? 'text-green-400' : 'text-red-400'
                           }`}>
-                            {item.tipo === 'receita' ? '+' : '-'} R$ {item.valor.toFixed(2)}
+                            {item.tipo === 'entrada' ? '+' : '-'} {formatBRL(item.valor)}
+                          </td>
+                          <td className={`py-3 px-4 text-right font-black font-mono tabular-nums whitespace-nowrap ${
+                            item.saldoAcumulado >= 0 ? 'text-white' : 'text-red-400'
+                          }`}>
+                            {formatBRL(item.saldoAcumulado)}
                           </td>
                         </tr>
                       ))
@@ -1357,32 +1858,261 @@ export default function AdminFinancial() {
             </div>
           )}
 
-          {/* TAB 2: RECEIVABLES */}
+          {/* TAB: VENDAS & CONCILIAÇÃO */}
+          {activeTab === 'sales' && (
+            <div className="space-y-6">
+              {/* Resumo de Vendas e Conciliação */}
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div className="bg-ink-900 border border-white/10 rounded-3xl p-5">
+                  <p className="text-[10px] text-gray-400 uppercase font-black tracking-widest">Total Vendido ({periodRange.label})</p>
+                  <p className="text-2xl font-black text-white mt-1 tabular-nums">{formatBRL(salesAnalytics.liquidoTotal)}</p>
+                  <p className="text-[11px] text-gray-400 mt-1">
+                    PDV: {formatBRL(salesAnalytics.balcaoLiquido)} · Online: {formatBRL(salesAnalytics.onlineLiquido)}
+                  </p>
+                </div>
+                <div className="bg-ink-900 border border-emerald-500/20 rounded-3xl p-5">
+                  <p className="text-[10px] text-emerald-400 uppercase font-black tracking-widest">Conciliado / Recebido</p>
+                  <p className="text-2xl font-black text-emerald-400 mt-1 tabular-nums">{formatBRL(salesAnalytics.conciliadoTotal)}</p>
+                  <p className="text-[11px] text-gray-400 mt-1">Dinheiro, Pix, Online pago e baixas</p>
+                </div>
+                <div className="bg-ink-900 border border-amber-500/20 rounded-3xl p-5">
+                  <p className="text-[10px] text-amber-400 uppercase font-black tracking-widest">Cartões/Vales a Conciliar</p>
+                  <p className="text-2xl font-black text-amber-400 mt-1 tabular-nums">{formatBRL(salesAnalytics.pendenteConcilCartoes)}</p>
+                  <p className="text-[11px] text-gray-400 mt-1">No período filtrado (Fiado: {formatBRL(salesAnalytics.pendenteFiado)})</p>
+                </div>
+                <div className="bg-ink-900 border border-white/10 rounded-3xl p-5">
+                  <p className="text-[10px] text-gray-400 uppercase font-black tracking-widest">Taxas Est. / Ticket Médio</p>
+                  <p className="text-2xl font-black text-gold-400 mt-1 tabular-nums">{formatBRL(salesAnalytics.ticketMedio)}</p>
+                  <p className="text-[11px] text-gray-400 mt-1">Taxas estimadas: {formatBRL(salesAnalytics.taxaEstimadaTotal)}</p>
+                </div>
+              </div>
+
+              {/* Resumo por Forma de Pagamento */}
+              <div className="bg-ink-900 border border-white/10 rounded-3xl p-6 shadow-xl space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/5 pb-3">
+                  <h3 className="text-base font-display font-bold text-white flex items-center gap-2">
+                    <CreditCard className="text-gold-500 w-5 h-5" /> Consolidado por Forma de Pagamento ({periodRange.label})
+                  </h3>
+                  {pendingSalesReceivableIds.length > 0 && (
+                    <button
+                      onClick={() => handleBatchReconcile(pendingSalesReceivableIds)}
+                      disabled={isReconcilingBatch}
+                      className="bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-ink-950 font-black text-xs uppercase tracking-wider px-4 py-2 rounded-xl transition-all flex items-center gap-2 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      {isReconcilingBatch
+                        ? 'Conciliando...'
+                        : `Conciliar Todos do Período (${pendingSalesReceivableIds.length})`}
+                    </button>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-white/5 text-gray-400 text-xs font-bold uppercase tracking-wider">
+                        <th className="py-3 px-4">Forma de Pagamento</th>
+                        <th className="py-3 px-4">Canal</th>
+                        <th className="py-3 px-4 text-right">Qtd.</th>
+                        <th className="py-3 px-4 text-right">Bruto</th>
+                        <th className="py-3 px-4 text-right">Conciliado</th>
+                        <th className="py-3 px-4 text-right">Pendente</th>
+                        <th className="py-3 px-4 text-right">Taxa Est.</th>
+                        <th className="py-3 px-4 text-right">Líquido Est.</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5 text-xs text-gray-300">
+                      {salesAnalytics.paymentSummary.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-8 text-center text-gray-500 italic">
+                            Nenhuma venda concluída no período selecionado.
+                          </td>
+                        </tr>
+                      ) : (
+                        salesAnalytics.paymentSummary.map((r, idx) => (
+                          <tr key={idx} className="hover:bg-white/5">
+                            <td className="py-3 px-4 font-bold text-white">{r.metodo}</td>
+                            <td className="py-3 px-4 text-gray-400">{r.canal}</td>
+                            <td className="py-3 px-4 text-right font-mono">{r.qtd}</td>
+                            <td className="py-3 px-4 text-right font-mono font-bold text-white">{formatBRL(r.bruto)}</td>
+                            <td className="py-3 px-4 text-right font-mono text-emerald-400 font-bold">{formatBRL(r.conciliado)}</td>
+                            <td className={`py-3 px-4 text-right font-mono font-bold ${r.pendente > 0 ? 'text-amber-400' : 'text-gray-500'}`}>
+                              {formatBRL(r.pendente)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono text-red-400">{formatBRL(r.taxaEstimada)}</td>
+                            <td className="py-3 px-4 text-right font-mono font-black text-gold-400">{formatBRL(r.liquido)}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Lista detalhada de Vendas & Conciliação individual/em lote */}
+              <div className="bg-ink-900 border border-white/10 rounded-3xl p-6 shadow-xl space-y-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/5 pb-4">
+                  <h3 className="text-base font-display font-bold text-white">
+                    Detalhamento de Vendas ({salesAnalytics.rows.length})
+                  </h3>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(['all', 'PDV', 'Online'] as const).map(ch => (
+                      <button
+                        key={ch}
+                        onClick={() => setSalesChannelFilter(ch)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                          salesChannelFilter === ch ? 'bg-gold-500 text-ink-950' : 'bg-ink-950 border border-white/10 text-gray-400 hover:text-white'
+                        }`}
+                      >
+                        {ch === 'all' ? 'Todos Canais' : ch}
+                      </button>
+                    ))}
+                    <select
+                      value={salesConcilFilter}
+                      onChange={e => setSalesConcilFilter(e.target.value as any)}
+                      className="bg-ink-950 border border-white/10 rounded-xl px-3 py-1.5 text-xs font-bold text-white focus:outline-none cursor-pointer"
+                      style={{ colorScheme: 'dark' }}
+                    >
+                      <option value="all">Todas Situações</option>
+                      <option value="conciliada">Conciliadas / Pagas</option>
+                      <option value="pendente">Pendentes de Conciliação</option>
+                      <option value="cancelada">Canceladas</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-white/5 text-gray-400 text-xs font-bold uppercase tracking-wider">
+                        <th className="py-3 px-4">Data/Hora</th>
+                        <th className="py-3 px-4">Canal</th>
+                        <th className="py-3 px-4">Ref.</th>
+                        <th className="py-3 px-4">Cliente</th>
+                        <th className="py-3 px-4">Pagamento</th>
+                        <th className="py-3 px-4 text-right">Desconto</th>
+                        <th className="py-3 px-4 text-right">Valor Final</th>
+                        <th className="py-3 px-4">Conciliação</th>
+                        <th className="py-3 px-4 text-center">Ação</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5 text-xs text-gray-300">
+                      {salesAnalytics.rows.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="py-12 text-center text-gray-500 italic">
+                            Nenhuma venda encontrada para os filtros selecionados.
+                          </td>
+                        </tr>
+                      ) : (
+                        salesAnalytics.rows.map(row => (
+                          <tr key={`${row.canal}_${row.id}`} className="hover:bg-white/5">
+                            <td className="py-3 px-4 font-bold text-gray-400 whitespace-nowrap">{formatDateTimeBR(row.data)}</td>
+                            <td className="py-3 px-4">
+                              <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                                row.canal === 'Online' ? 'bg-blue-500/10 text-blue-400' : 'bg-gold-500/10 text-gold-400'
+                              }`}>
+                                {row.canal === 'Online' ? <Globe className="w-3 h-3" /> : <Store className="w-3 h-3" />}
+                                {row.canal}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-gray-400">#{row.referencia}</td>
+                            <td className="py-3 px-4 font-bold text-white">{row.cliente}</td>
+                            <td className="py-3 px-4 text-gray-300">{row.pagamento}</td>
+                            <td className="py-3 px-4 text-right font-mono text-gray-400">
+                              {row.desconto > 0 ? formatBRL(row.desconto) : '-'}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono font-black text-white">{formatBRL(row.valorFinal)}</td>
+                            <td className="py-3 px-4">
+                              <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                                row.conciliacaoState === 'conciliada'
+                                  ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                                  : row.conciliacaoState === 'pendente'
+                                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                                  : 'bg-red-500/15 text-red-400 border border-red-500/30'
+                              }`}>
+                                {row.statusConciliacao}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              {row.pendingReceivableIds.length > 0 ? (
+                                <button
+                                  onClick={() => handleBatchReconcile(row.pendingReceivableIds)}
+                                  disabled={isReconcilingBatch}
+                                  className="bg-emerald-500 hover:bg-emerald-600 text-ink-950 font-black text-[10px] uppercase px-2.5 py-1 rounded-lg transition-all cursor-pointer"
+                                >
+                                  Conciliar
+                                </button>
+                              ) : (
+                                <span className="text-gray-600">-</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB: RECEIVABLES */}
           {activeTab === 'receivables' && (
             <div className="bg-ink-900 border border-white/10 rounded-3xl p-6 shadow-xl space-y-6">
-              <div className="flex justify-between items-center border-b border-white/5 pb-4">
+              <div className="flex flex-wrap justify-between items-center gap-3 border-b border-white/5 pb-4">
                 <div>
                   <h3 className="text-lg font-display font-bold text-white flex items-center gap-2">
                     <ArrowUpRight className="text-gold-500 w-5 h-5" /> Contas a Receber
                   </h3>
-                  <p className="text-xs text-gray-400 mt-0.5">Receitas a prazo, duplicatas de clientes e recebíveis previstos</p>
+                  <p className="text-xs text-gray-400 mt-0.5">
+                    Cartões/vales gerados no PDV para conciliação, vendas fiado/convênio e receitas manuais.
+                  </p>
                 </div>
-                <button
-                  onClick={() => setIsReceivableModalOpen(true)}
-                  className="bg-gold-500 hover:bg-gold-600 text-ink-950 font-black text-xs uppercase tracking-widest px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 shadow-lg shadow-gold-500/10"
-                >
-                  <Plus className="w-4 h-4 text-ink-950" /> Lançar Receita
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {pendingFilteredReceivableIds.length > 0 && (
+                    <button
+                      onClick={() => {
+                        if (selectedReceivableIds.length === pendingFilteredReceivableIds.length) {
+                          setSelectedReceivableIds([]);
+                        } else {
+                          setSelectedReceivableIds(pendingFilteredReceivableIds);
+                        }
+                      }}
+                      className="bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 font-bold text-xs px-3 py-2.5 rounded-xl transition-all cursor-pointer"
+                    >
+                      {selectedReceivableIds.length === pendingFilteredReceivableIds.length
+                        ? 'Desmarcar Todos'
+                        : `Selecionar Pendentes (${pendingFilteredReceivableIds.length})`}
+                    </button>
+                  )}
+                  {selectedReceivableIds.length > 0 && (
+                    <button
+                      onClick={() => handleBatchReconcile(selectedReceivableIds)}
+                      disabled={isReconcilingBatch}
+                      className="bg-emerald-500 hover:bg-emerald-600 text-ink-950 font-black text-xs uppercase tracking-wider px-4 py-2.5 rounded-xl transition-all flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      Receber Selecionados ({selectedReceivableIds.length})
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setIsReceivableModalOpen(true)}
+                    className="bg-gold-500 hover:bg-gold-600 text-ink-950 font-black text-xs uppercase tracking-widest px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 shadow-lg shadow-gold-500/10 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4 text-ink-950" /> Lançar Receita
+                  </button>
+                </div>
               </div>
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-white/5 text-gray-400 text-xs font-bold uppercase tracking-wider">
+                      <th className="py-3.5 px-3 w-8"></th>
                       <th className="py-3.5 px-4">Vencimento</th>
-                      <th className="py-3.5 px-4">Empresa</th>
+                      <th className="py-3.5 px-4">Origem</th>
                       <th className="py-3.5 px-4">Descrição</th>
-                      <th className="py-3.5 px-4">Categoria</th>
                       <th className="py-3.5 px-4">Cliente</th>
                       <th className="py-3.5 px-4">Situação</th>
                       <th className="py-3.5 px-4 text-right">Valor</th>
@@ -1398,76 +2128,85 @@ export default function AdminFinancial() {
                       </tr>
                     ) : (
                       filteredRec.map(r => {
-                        const isOverdue = r.status !== 'pago' && r.vencimento.substring(0, 10) < todayStr;
-                        const isDueToday = r.status !== 'pago' && r.vencimento.substring(0, 10) === todayStr;
+                        const vencStr = extractLocalDateStr(r.vencimento);
+                        const isOverdue = r.status !== 'pago' && vencStr < todayStr;
+                        const isDueToday = r.status !== 'pago' && vencStr === todayStr;
+                        const isChecked = selectedReceivableIds.includes(r.id);
+                        const isCartaoPdv = Boolean(r.venda_id) || r.categoria === 'venda_balcao';
 
                         return (
                           <tr key={r.id} className="hover:bg-white/5 transition-colors">
-                            <td className="py-3.5 px-4">
+                            <td className="py-3.5 px-3">
+                              {r.status !== 'pago' && r.status !== 'cancelado' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedReceivableIds(prev =>
+                                      isChecked ? prev.filter(id => id !== r.id) : [...prev, r.id]
+                                    )
+                                  }
+                                  className="text-gray-400 hover:text-gold-400 cursor-pointer"
+                                >
+                                  {isChecked ? <CheckSquare className="w-4 h-4 text-gold-400" /> : <Square className="w-4 h-4" />}
+                                </button>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 whitespace-nowrap">
                               <span className={`font-bold block ${isOverdue ? 'text-red-400' : isDueToday ? 'text-yellow-400' : 'text-gray-300'}`}>
-                                {new Date(r.vencimento).toLocaleDateString('pt-BR')}
+                                {formatDateBR(r.vencimento)}
                               </span>
-                              {isOverdue && (
-                                <span className="text-[9px] text-red-400 font-bold uppercase tracking-wider">
-                                  ⚠️ Em atraso
-                                </span>
-                              )}
-                              {isDueToday && (
-                                <span className="text-[9px] text-yellow-400 font-bold uppercase tracking-wider">
-                                  🚨 Vence Hoje!
-                                </span>
-                              )}
+                              {isOverdue && <span className="text-[9px] text-red-400 font-bold uppercase">⚠️ Em atraso</span>}
+                              {isDueToday && <span className="text-[9px] text-yellow-400 font-bold uppercase">🚨 Vence Hoje!</span>}
                             </td>
-                            <td className="py-3.5 px-4 font-bold text-white">{r.empresas?.nome_fantasia || 'Loja'}</td>
-                            <td className="py-3.5 px-4 font-bold text-white">{r.descricao}</td>
                             <td className="py-3.5 px-4">
-                              <span className="px-2.5 py-1 bg-white/5 border border-white/5 text-gray-400 rounded-full text-[10px] font-bold uppercase">
-                                {r.categoria.replace('_', ' ')}
+                              <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                                isCartaoPdv ? 'bg-amber-500/10 text-amber-300 border border-amber-500/20' : 'bg-white/5 text-gray-300 border border-white/10'
+                              }`}>
+                                {isCartaoPdv ? 'PDV / Cartão' : r.categoria.replace('_', ' ')}
                               </span>
                             </td>
+                            <td className="py-3.5 px-4 font-bold text-white">{r.descricao}</td>
                             <td className="py-3.5 px-4 font-medium text-gray-300">{r.cliente_nome || 'Cliente Geral'}</td>
                             <td className="py-3.5 px-4">
                               <span className={`px-2.5 py-1 rounded-full font-black text-[9px] uppercase tracking-wider ${
-                                r.status === 'pago' 
-                                ? 'bg-green-500/20 text-green-400 border border-green-500/30' 
-                                : isOverdue
-                                ? 'bg-red-500/20 text-red-400 border border-red-500/30'
-                                : isDueToday
-                                ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
-                                : 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
+                                r.status === 'pago'
+                                  ? 'bg-green-500/20 text-green-400 border border-green-500/30'
+                                  : isOverdue
+                                  ? 'bg-red-500/20 text-red-400 border border-red-500/30'
+                                  : isDueToday
+                                  ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
+                                  : 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
                               }`}>
                                 {r.status === 'pago' ? 'Recebido' : isOverdue ? 'Atrasado' : isDueToday ? 'Vence Hoje' : 'A Vencer'}
                               </span>
                               {r.status === 'pago' && r.data_recebimento && (
-                                <p className="text-[9px] text-gray-500 mt-0.5">
-                                  Rec: {new Date(r.data_recebimento).toLocaleDateString('pt-BR')}
-                                </p>
+                                <p className="text-[9px] text-gray-500 mt-0.5">Rec: {formatDateBR(r.data_recebimento)}</p>
                               )}
                             </td>
-                            <td className="py-3.5 px-4 text-right font-black text-sm text-green-400 font-mono">
-                              R$ {(r.valor_pago || r.valor).toFixed(2)}
+                            <td className="py-3.5 px-4 text-right font-black text-sm text-green-400 font-mono tabular-nums whitespace-nowrap">
+                              {formatBRL(r.valor_pago ?? r.valor)}
                             </td>
                             <td className="py-3.5 px-4 text-center">
                               <div className="flex items-center justify-center gap-1.5">
                                 {r.status === 'pendente' ? (
                                   <button
                                     onClick={() => setActiveLiquidation({ item: r, type: 'receivable' })}
-                                    className="bg-green-500 hover:bg-green-600 text-ink-950 font-black text-[10px] uppercase tracking-wider px-3 py-1.5 rounded-xl transition-all shadow-md shadow-green-500/10 flex items-center gap-1"
+                                    className="bg-green-500 hover:bg-green-600 text-ink-950 font-black text-[10px] uppercase tracking-wider px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 cursor-pointer"
                                   >
                                     <CheckCircle2 className="w-3 h-3" /> Receber
                                   </button>
                                 ) : (
                                   <button
                                     onClick={() => handleReopenBill(r.id, 'receivable')}
-                                    className="p-1.5 text-gray-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors"
-                                    title="Estornar recebimento (Reabrir como pendente)"
+                                    className="p-1.5 text-gray-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
+                                    title="Estornar recebimento"
                                   >
                                     <RotateCcw className="w-3.5 h-3.5 text-yellow-400" />
                                   </button>
                                 )}
                                 <button
                                   onClick={() => handleDeleteBill(r.id, 'receivable')}
-                                  className="p-1.5 text-gray-500 hover:text-red-400 rounded-lg hover:bg-red-500/10 transition-colors"
+                                  className="p-1.5 text-gray-500 hover:text-red-400 rounded-lg hover:bg-red-500/10 transition-colors cursor-pointer"
                                   title="Excluir Lançamento"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -1484,7 +2223,7 @@ export default function AdminFinancial() {
             </div>
           )}
 
-          {/* TAB 3: PAYABLES */}
+          {/* TAB: PAYABLES */}
           {activeTab === 'payables' && (
             <div className="bg-ink-900 border border-white/10 rounded-3xl p-6 shadow-xl space-y-6">
               <div className="flex justify-between items-center border-b border-white/5 pb-4">
@@ -1496,7 +2235,7 @@ export default function AdminFinancial() {
                 </div>
                 <button
                   onClick={() => setIsPayableModalOpen(true)}
-                  className="bg-gold-500 hover:bg-gold-600 text-ink-950 font-black text-xs uppercase tracking-widest px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 shadow-lg shadow-gold-500/10"
+                  className="bg-gold-500 hover:bg-gold-600 text-ink-950 font-black text-xs uppercase tracking-widest px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 shadow-lg shadow-gold-500/10 cursor-pointer"
                 >
                   <Plus className="w-4 h-4 text-ink-950" /> Lançar Despesa
                 </button>
@@ -1525,32 +2264,23 @@ export default function AdminFinancial() {
                       </tr>
                     ) : (
                       filteredPay.map(p => {
-                        const isOverdue = p.status !== 'pago' && p.vencimento.substring(0, 10) < todayStr;
-                        const isDueToday = p.status !== 'pago' && p.vencimento.substring(0, 10) === todayStr;
+                        const vencStr = extractLocalDateStr(p.vencimento);
+                        const isOverdue = p.status !== 'pago' && vencStr < todayStr;
+                        const isDueToday = p.status !== 'pago' && vencStr === todayStr;
 
                         return (
                           <tr key={p.id} className="hover:bg-white/5 transition-colors">
-                            <td className="py-3.5 px-4">
+                            <td className="py-3.5 px-4 whitespace-nowrap">
                               <span className={`font-bold block ${isOverdue ? 'text-red-400 font-black' : isDueToday ? 'text-yellow-400 font-black' : 'text-gray-300'}`}>
-                                {new Date(p.vencimento).toLocaleDateString('pt-BR')}
+                                {formatDateBR(p.vencimento)}
                               </span>
-                              {isOverdue && (
-                                <span className="text-[9px] text-red-400 font-bold uppercase tracking-wider">
-                                  ⚠️ Em atraso
-                                </span>
-                              )}
-                              {isDueToday && (
-                                <span className="text-[9px] text-yellow-400 font-bold uppercase tracking-wider">
-                                  🚨 Vence Hoje!
-                                </span>
-                              )}
+                              {isOverdue && <span className="text-[9px] text-red-400 font-bold uppercase">⚠️ Em atraso</span>}
+                              {isDueToday && <span className="text-[9px] text-yellow-400 font-bold uppercase">🚨 Vence Hoje!</span>}
                             </td>
                             <td className="py-3.5 px-4 font-bold text-white">{p.empresas?.nome_fantasia || 'Loja'}</td>
                             <td className="py-3.5 px-4">
                               <p className="font-bold text-white">{p.descricao}</p>
-                              {p.documento_numero && (
-                                <span className="text-[9px] text-gray-500 font-mono">Doc #{p.documento_numero}</span>
-                              )}
+                              {p.documento_numero && <span className="text-[9px] text-gray-500 font-mono">Doc #{p.documento_numero}</span>}
                             </td>
                             <td className="py-3.5 px-4">
                               <span className="px-2.5 py-1 bg-white/5 border border-white/5 text-gray-400 rounded-full text-[10px] font-bold uppercase">
@@ -1562,46 +2292,46 @@ export default function AdminFinancial() {
                             </td>
                             <td className="py-3.5 px-4">
                               <span className={`px-2.5 py-1 rounded-full font-black text-[9px] uppercase tracking-wider ${
-                                p.status === 'pago' 
-                                ? 'bg-green-500/20 text-green-400 border border-green-500/30' 
-                                : isOverdue
-                                ? 'bg-red-500/20 text-red-400 border border-red-500/30'
-                                : isDueToday
-                                ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
-                                : 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
+                                p.status === 'pago'
+                                  ? 'bg-green-500/20 text-green-400 border border-green-500/30'
+                                  : isOverdue
+                                  ? 'bg-red-500/20 text-red-400 border border-red-500/30'
+                                  : isDueToday
+                                  ? 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
+                                  : 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
                               }`}>
                                 {p.status === 'pago' ? 'Pago' : isOverdue ? 'Atrasado' : isDueToday ? 'Vence Hoje' : 'A Vencer'}
                               </span>
                               {p.status === 'pago' && p.data_pagamento && (
                                 <p className="text-[9px] text-gray-500 mt-0.5">
-                                  Pago em: {new Date(p.data_pagamento).toLocaleDateString('pt-BR')} {p.forma_pagamento ? `(${p.forma_pagamento})` : ''}
+                                  Pago: {formatDateBR(p.data_pagamento)} {p.forma_pagamento ? `(${p.forma_pagamento})` : ''}
                                 </p>
                               )}
                             </td>
-                            <td className="py-3.5 px-4 text-right font-black text-sm text-red-400 font-mono">
-                              R$ {(p.valor_pago || p.valor).toFixed(2)}
+                            <td className="py-3.5 px-4 text-right font-black text-sm text-red-400 font-mono tabular-nums whitespace-nowrap">
+                              {formatBRL(p.valor_pago ?? p.valor)}
                             </td>
                             <td className="py-3.5 px-4 text-center">
                               <div className="flex items-center justify-center gap-1.5">
                                 {p.status === 'pendente' ? (
                                   <button
                                     onClick={() => setActiveLiquidation({ item: p, type: 'payable' })}
-                                    className="bg-red-600 hover:bg-red-500 text-white font-black text-[10px] uppercase tracking-wider px-3.5 py-1.5 rounded-xl transition-all shadow-md shadow-red-600/20 flex items-center gap-1"
+                                    className="bg-red-600 hover:bg-red-500 text-white font-black text-[10px] uppercase tracking-wider px-3.5 py-1.5 rounded-xl transition-all flex items-center gap-1 cursor-pointer"
                                   >
                                     <CheckCircle2 className="w-3 h-3" /> Liquidar
                                   </button>
                                 ) : (
                                   <button
                                     onClick={() => handleReopenBill(p.id, 'payable')}
-                                    className="p-1.5 text-gray-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors"
-                                    title="Estornar pagamento (Reabrir como pendente)"
+                                    className="p-1.5 text-gray-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
+                                    title="Estornar pagamento"
                                   >
                                     <RotateCcw className="w-3.5 h-3.5 text-yellow-400" />
                                   </button>
                                 )}
                                 <button
                                   onClick={() => handleDeleteBill(p.id, 'payable')}
-                                  className="p-1.5 text-gray-500 hover:text-red-400 rounded-lg hover:bg-red-500/10 transition-colors"
+                                  className="p-1.5 text-gray-500 hover:text-red-400 rounded-lg hover:bg-red-500/10 transition-colors cursor-pointer"
                                   title="Excluir Lançamento"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -1618,7 +2348,7 @@ export default function AdminFinancial() {
             </div>
           )}
 
-          {/* TAB 4: RECURRING EXPENSES (CONTA AZUL STYLE) */}
+          {/* TAB: RECURRING EXPENSES */}
           {activeTab === 'recorrentes' && (
             <RecurringExpensesManager
               companies={companies}
@@ -1628,26 +2358,31 @@ export default function AdminFinancial() {
             />
           )}
 
-          {/* TAB 4: CAIXAS LOGS */}
+          {/* TAB: CAIXAS LOGS (CORRIGIDO COM DINHEIRO REAL DA GAVETA) */}
           {activeTab === 'caixas' && (
             <div className="bg-ink-900 border border-white/10 rounded-3xl p-6 shadow-xl space-y-6">
-              <h3 className="text-lg font-display font-bold text-white border-b border-white/5 pb-4 flex items-center gap-2">
-                <Calculator className="text-gold-500 w-5 h-5" /> Controle de Turnos (Abertura/Fechamento de Caixa)
-              </h3>
+              <div className="border-b border-white/5 pb-4">
+                <h3 className="text-lg font-display font-bold text-white flex items-center gap-2">
+                  <Calculator className="text-gold-500 w-5 h-5" /> Controle de Turnos (Conferência Real da Gaveta)
+                </h3>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  O "Esperado em Dinheiro" considera apenas Fundo Inicial + Vendas em Dinheiro + Suprimentos - Sangrias (não soma cartão/Pix na gaveta física).
+                </p>
+              </div>
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-white/5 text-gray-400 text-xs font-bold uppercase tracking-wider">
-                      <th className="py-3.5 px-4">Abertura</th>
-                      <th className="py-3.5 px-4">Fechamento</th>
-                      <th className="py-3.5 px-4">Empresa</th>
+                      <th className="py-3.5 px-4">Abertura / Fechamento</th>
                       <th className="py-3.5 px-4">Status</th>
-                      <th className="py-3.5 px-4 text-right">Fundo de Troco</th>
-                      <th className="py-3.5 px-4 text-right">Vendas PDV</th>
-                      <th className="py-3.5 px-4 text-right">Saldo Esperado</th>
-                      <th className="py-3.5 px-4 text-right">Saldo Fechamento</th>
-                      <th className="py-3.5 px-4 text-right">Diferença (Quebra)</th>
+                      <th className="py-3.5 px-4 text-right">Fundo Inicial</th>
+                      <th className="py-3.5 px-4 text-right">Vendas Totais</th>
+                      <th className="py-3.5 px-4 text-right">Em Dinheiro</th>
+                      <th className="py-3.5 px-4 text-right">Supr. / Sangria</th>
+                      <th className="py-3.5 px-4 text-right">Esperado Gaveta</th>
+                      <th className="py-3.5 px-4 text-right">Contado</th>
+                      <th className="py-3.5 px-4 text-right">Quebra</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5 text-xs text-gray-300">
@@ -1659,52 +2394,56 @@ export default function AdminFinancial() {
                       </tr>
                     ) : (
                       caixas.map(c => {
-                        const expected = c.saldo_inicial + (c.total_vendas || 0);
-                        const diff = c.saldo_final !== undefined ? c.saldo_final - expected : 0;
-                        
+                        const expectedDinheiro = c.esperado_dinheiro ?? c.saldo_inicial;
+                        const diff = c.saldo_final !== undefined ? c.saldo_final - expectedDinheiro : undefined;
+
                         return (
                           <tr key={c.id} className="hover:bg-white/5 transition-colors">
-                            <td className="py-3 px-4 font-bold text-gray-500">
-                              {new Date(c.data_abertura).toLocaleString('pt-BR')}
+                            <td className="py-3 px-4 font-bold text-gray-400">
+                              <div>{formatDateTimeBR(c.data_abertura)}</div>
+                              {c.data_fechamento && (
+                                <div className="text-[10px] text-gray-500">Fech: {formatDateTimeBR(c.data_fechamento)}</div>
+                              )}
                             </td>
-                            <td className="py-3 px-4 font-bold text-gray-500">
-                              {c.data_fechamento ? new Date(c.data_fechamento).toLocaleString('pt-BR') : <span className="text-gray-700">-</span>}
-                            </td>
-                            <td className="py-3 px-4 font-bold text-white">{c.empresas?.nome_fantasia}</td>
                             <td className="py-3 px-4">
                               <span className={`px-2 py-0.5 rounded-full font-black text-[9px] uppercase ${
-                                c.status === 'aberto' 
-                                ? 'bg-green-500/10 text-green-400 border border-green-500/20' 
-                                : 'bg-gray-500/10 text-gray-400 border border-white/5'
+                                c.status === 'aberto'
+                                  ? 'bg-green-500/10 text-green-400 border border-green-500/20'
+                                  : 'bg-gray-500/10 text-gray-400 border border-white/5'
                               }`}>
                                 {c.status}
                               </span>
                             </td>
-                            <td className="py-3 px-4 text-right font-semibold text-white">
-                              R$ {c.saldo_inicial.toFixed(2)}
+                            <td className="py-3 px-4 text-right font-semibold text-white tabular-nums">
+                              {formatBRL(c.saldo_inicial)}
                             </td>
-                            <td className="py-3 px-4 text-right font-semibold text-white">
-                              R$ {(c.total_vendas || 0).toFixed(2)}
+                            <td className="py-3 px-4 text-right font-semibold text-gray-300 tabular-nums">
+                              {formatBRL(c.total_vendas || 0)}
                             </td>
-                            <td className="py-3 px-4 text-right font-black text-white">
-                              R$ {expected.toFixed(2)}
+                            <td className="py-3 px-4 text-right font-semibold text-emerald-400 tabular-nums">
+                              {formatBRL(c.vendas_dinheiro || 0)}
                             </td>
-                            <td className="py-3 px-4 text-right font-black text-gold-500">
-                              {c.saldo_final !== undefined ? `R$ ${c.saldo_final.toFixed(2)}` : '-'}
+                            <td className="py-3 px-4 text-right text-[11px] tabular-nums">
+                              <span className="text-green-400">+{formatBRL(c.suprimentos || 0)}</span>
+                              {' / '}
+                              <span className="text-orange-400">-{formatBRL(c.sangrias || 0)}</span>
                             </td>
-                            <td className={`py-3 px-4 text-right font-black ${
-                              c.saldo_final === undefined
-                              ? 'text-gray-500'
-                              : diff === 0
-                              ? 'text-green-500'
-                              : diff > 0
-                              ? 'text-blue-400'
-                              : 'text-red-400'
+                            <td className="py-3 px-4 text-right font-black text-white tabular-nums">
+                              {formatBRL(expectedDinheiro)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-black text-gold-500 tabular-nums">
+                              {c.saldo_final !== undefined ? formatBRL(c.saldo_final) : '-'}
+                            </td>
+                            <td className={`py-3 px-4 text-right font-black tabular-nums ${
+                              diff === undefined
+                                ? 'text-gray-500'
+                                : Math.abs(diff) < 0.01
+                                ? 'text-green-500'
+                                : diff > 0
+                                ? 'text-blue-400'
+                                : 'text-red-400'
                             }`}>
-                              {c.saldo_final !== undefined 
-                                ? `${diff > 0 ? '+' : ''} R$ ${diff.toFixed(2)}` 
-                                : '-'
-                              }
+                              {diff !== undefined ? formatBRL(diff) : '-'}
                             </td>
                           </tr>
                         );
@@ -1716,7 +2455,7 @@ export default function AdminFinancial() {
             </div>
           )}
 
-          {/* TAB 5: FISCAL PANEL */}
+          {/* TAB: FISCAL PANEL */}
           {activeTab === 'fiscal' && (
             <div className="bg-ink-900 border border-white/10 rounded-3xl p-6 shadow-xl space-y-6">
               <div className="flex justify-between items-center border-b border-white/5 pb-4">
@@ -1726,7 +2465,7 @@ export default function AdminFinancial() {
                 <button
                   onClick={fetchFiscalData}
                   disabled={loadingFiscal}
-                  className="bg-white/5 hover:bg-white/10 text-white font-black text-xs uppercase tracking-widest px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 disabled:opacity-50"
+                  className="bg-white/5 hover:bg-white/10 text-white font-black text-xs uppercase tracking-widest px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 disabled:opacity-50 cursor-pointer"
                 >
                   <RefreshCcw className={`w-4 h-4 text-white ${loadingFiscal ? 'animate-spin' : ''}`} /> Atualizar
                 </button>
@@ -1766,56 +2505,38 @@ export default function AdminFinancial() {
 
                         return (
                           <tr key={venda.id} className="hover:bg-white/5 transition-colors">
-                            <td className="py-3 px-4 font-bold text-gray-500">
-                              {new Date(venda.created_at).toLocaleString('pt-BR')}
-                            </td>
-                            <td className="py-3 px-4 font-bold text-white">
-                              {venda.customers?.name || 'Consumidor Final'}
-                            </td>
-                            <td className="py-3 px-4 text-right font-black text-sm text-gold-400">
-                              R$ {Number(venda.valor_final).toFixed(2)}
+                            <td className="py-3 px-4 font-bold text-gray-400">{formatDateTimeBR(venda.created_at)}</td>
+                            <td className="py-3 px-4 font-bold text-white">{venda.customers?.name || 'Consumidor Final'}</td>
+                            <td className="py-3 px-4 text-right font-black text-sm text-gold-400 tabular-nums">
+                              {formatBRL(venda.valor_final)}
                             </td>
                             <td className="py-3 px-4 text-center">
-                              {(() => {
-                                if (!doc) {
-                                  return (
-                                    <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-gray-500/10 text-gray-400 border border-white/5">
-                                      Não Emitido
-                                    </span>
-                                  );
-                                }
-                                if (doc.status === 'emitido') {
-                                  return (
-                                    <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-green-500/10 text-green-400 border border-green-500/20">
-                                      Emitido
-                                    </span>
-                                  );
-                                }
-                                if (doc.status === 'pendente') {
-                                  return (
-                                    <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-yellow-500/10 text-yellow-500 border border-yellow-500/20 animate-pulse">
-                                      Processando
-                                    </span>
-                                  );
-                                }
-                                if (doc.status === 'erro') {
-                                  return (
-                                    <div className="flex flex-col items-center gap-1">
-                                      <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-red-500/10 text-red-400 border border-red-500/20">
-                                        Erro
-                                      </span>
-                                      <span className="text-[9px] text-red-500/80 max-w-[180px] break-words text-center">
-                                        {doc.erro_retorno || 'Erro desconhecido'}
-                                      </span>
-                                    </div>
-                                  );
-                                }
-                                return (
-                                  <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-gray-500/10 text-gray-400 border border-white/5">
-                                    {doc.status}
+                              {!doc ? (
+                                <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-gray-500/10 text-gray-400 border border-white/5">
+                                  Não Emitido
+                                </span>
+                              ) : doc.status === 'emitido' ? (
+                                <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-green-500/10 text-green-400 border border-green-500/20">
+                                  Emitido
+                                </span>
+                              ) : doc.status === 'pendente' ? (
+                                <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-yellow-500/10 text-yellow-500 border border-yellow-500/20 animate-pulse">
+                                  Processando
+                                </span>
+                              ) : doc.status === 'erro' ? (
+                                <div className="flex flex-col items-center gap-1">
+                                  <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-red-500/10 text-red-400 border border-red-500/20">
+                                    Erro
                                   </span>
-                                );
-                              })()}
+                                  <span className="text-[9px] text-red-500/80 max-w-[180px] break-words text-center">
+                                    {doc.erro_retorno || 'Erro desconhecido'}
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full font-black text-[9px] uppercase bg-gray-500/10 text-gray-400 border border-white/5">
+                                  {doc.status}
+                                </span>
+                              )}
                             </td>
                             <td className="py-3 px-4 text-center">
                               {doc?.status === 'emitido' ? (
@@ -1823,26 +2544,17 @@ export default function AdminFinancial() {
                                   <button
                                     onClick={() => handleDownloadFiscalDoc(doc.chave || doc.id, 'pdf', doc.pdf_url, venda)}
                                     disabled={loadingDocId === `${doc.chave || doc.id}_pdf`}
-                                    className="text-gold-400 hover:text-gold-500 disabled:opacity-50 font-bold flex items-center gap-1 text-[11px]"
+                                    className="text-gold-400 hover:text-gold-500 disabled:opacity-50 font-bold flex items-center gap-1 text-[11px] cursor-pointer"
                                   >
-                                    {loadingDocId === `${doc.chave || doc.id}_pdf` ? (
-                                      <RefreshCcw className="w-3 h-3 animate-spin" />
-                                    ) : (
-                                      <ExternalLink className="w-3 h-3" />
-                                    )}
+                                    {loadingDocId === `${doc.chave || doc.id}_pdf` ? <RefreshCcw className="w-3 h-3 animate-spin" /> : <ExternalLink className="w-3 h-3" />}
                                     PDF
                                   </button>
-
                                   <button
                                     onClick={() => handleDownloadFiscalDoc(doc.chave || doc.id, 'xml', doc.xml_url)}
                                     disabled={loadingDocId === `${doc.chave || doc.id}_xml`}
-                                    className="text-gray-400 hover:text-gray-300 disabled:opacity-50 font-bold flex items-center gap-1 text-[11px]"
+                                    className="text-gray-400 hover:text-gray-300 disabled:opacity-50 font-bold flex items-center gap-1 text-[11px] cursor-pointer"
                                   >
-                                    {loadingDocId === `${doc.chave || doc.id}_xml` ? (
-                                      <RefreshCcw className="w-3 h-3 animate-spin" />
-                                    ) : (
-                                      <ExternalLink className="w-3 h-3" />
-                                    )}
+                                    {loadingDocId === `${doc.chave || doc.id}_xml` ? <RefreshCcw className="w-3 h-3 animate-spin" /> : <ExternalLink className="w-3 h-3" />}
                                     XML
                                   </button>
                                 </div>
@@ -1856,33 +2568,28 @@ export default function AdminFinancial() {
                                   <button
                                     onClick={() => handleEmitInvoice(venda.id)}
                                     disabled={isEmitting || emittingSaleId !== null}
-                                    className="bg-green-500 hover:bg-green-600 disabled:opacity-50 text-ink-950 font-black text-[9px] uppercase tracking-wider px-2.5 py-1 rounded-xl transition-all flex items-center gap-1 shrink-0"
+                                    className="bg-green-500 hover:bg-green-600 disabled:opacity-50 text-ink-950 font-black text-[9px] uppercase tracking-wider px-2.5 py-1 rounded-xl transition-all flex items-center gap-1 shrink-0 cursor-pointer"
                                   >
-                                    {isEmitting ? (
-                                      <RefreshCcw className="w-3 h-3 animate-spin" />
-                                    ) : null}
+                                    {isEmitting && <RefreshCcw className="w-3 h-3 animate-spin" />}
                                     {doc?.status === 'emitido' ? 'Reemitir / Atualizar' : doc ? 'Reemitir' : 'Emitir NFC-e'}
                                   </button>
                                 )}
-                                
+                                <button
+                                  onClick={() => handlePrintLocalReceipt(venda)}
+                                  className="bg-white/5 hover:bg-white/10 text-gray-300 font-bold text-[9px] uppercase tracking-wider px-2.5 py-1 rounded-xl transition-all flex items-center gap-1 shrink-0 cursor-pointer"
+                                >
+                                  <Printer className="w-3 h-3" /> Recibo
+                                </button>
                                 {tefTransac && (
                                   <button
                                     onClick={() => {
-                                      if (tefTransac.comprovante_cliente) {
-                                        handlePrintTefReceipt(tefTransac.comprovante_cliente);
-                                      }
-                                      if (tefTransac.comprovante_estabelecimento) {
-                                        setTimeout(() => handlePrintTefReceipt(tefTransac.comprovante_estabelecimento), 500);
-                                      }
+                                      if (tefTransac.comprovante_cliente) handlePrintTefReceipt(tefTransac.comprovante_cliente);
+                                      if (tefTransac.comprovante_estabelecimento) setTimeout(() => handlePrintTefReceipt(tefTransac.comprovante_estabelecimento), 500);
                                     }}
-                                    className="bg-gold-500 hover:bg-gold-600 text-ink-950 font-black text-[9px] uppercase tracking-wider px-2.5 py-1 rounded-xl transition-all flex items-center gap-1 shrink-0"
+                                    className="bg-gold-500 hover:bg-gold-600 text-ink-950 font-black text-[9px] uppercase tracking-wider px-2.5 py-1 rounded-xl transition-all flex items-center gap-1 shrink-0 cursor-pointer"
                                   >
                                     <Printer className="w-3.5 h-3.5" /> Reimprimir TEF
                                   </button>
-                                )}
-
-                                {!(!doc || doc.status === 'erro') && !tefTransac && (
-                                  <span className="text-gray-600">-</span>
                                 )}
                               </div>
                             </td>
@@ -1895,7 +2602,6 @@ export default function AdminFinancial() {
               </div>
             </div>
           )}
-
         </div>
       )}
 
@@ -1904,13 +2610,15 @@ export default function AdminFinancial() {
         {isPayableModalOpen && (
           <div className="fixed inset-0 z-[150] flex items-center justify-center p-4">
             <div onClick={() => setIsPayableModalOpen(false)} className="absolute inset-0 bg-black/80 backdrop-blur-sm" />
-            <motion.div 
-              initial={{ opacity: 0, scale: 0.95 }} 
-              animate={{ opacity: 1, scale: 1 }} 
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
               className="relative w-full max-w-md bg-ink-900 border border-white/10 rounded-[2.5rem] p-6 shadow-2xl overflow-y-auto max-h-[90vh]"
             >
-              <h3 className="text-lg font-display font-black text-white uppercase tracking-tight mb-6">Lançar Nova Despesa (Contas a Pagar)</h3>
+              <h3 className="text-lg font-display font-black text-white uppercase tracking-tight mb-6">
+                Lançar Nova Despesa (Contas a Pagar)
+              </h3>
 
               <form onSubmit={handleSavePayable} className="space-y-4">
                 <div className="space-y-1">
@@ -1995,22 +2703,20 @@ export default function AdminFinancial() {
                   </select>
                 </div>
 
-                {/* Bloco de Parcelamento / Despesa Recorrente Parcelada */}
                 <div className="pt-2 border-t border-white/5 space-y-3">
                   <div className="flex items-center justify-between p-3 bg-white/5 rounded-2xl border border-white/5">
                     <div>
                       <p className="text-xs font-bold text-white flex items-center gap-1.5">
-                        <Repeat className="w-3.5 h-3.5 text-gold-500" />
-                        Despesa Parcelada?
+                        <Repeat className="w-3.5 h-3.5 text-gold-500" /> Despesa Parcelada?
                       </p>
                       <p className="text-[10px] text-gray-400">Gerar múltiplas parcelas com vencimentos futuros</p>
                     </div>
                     <label className="relative inline-flex items-center cursor-pointer">
-                      <input 
-                        type="checkbox" 
-                        checked={newPayable.is_parcelado} 
+                      <input
+                        type="checkbox"
+                        checked={newPayable.is_parcelado}
                         onChange={e => setNewPayable({ ...newPayable, is_parcelado: e.target.checked })}
-                        className="sr-only peer" 
+                        className="sr-only peer"
                       />
                       <div className="w-11 h-6 bg-ink-950 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-gold-500"></div>
                     </label>
@@ -2036,7 +2742,6 @@ export default function AdminFinancial() {
                             className="w-full bg-ink-900 border border-white/10 rounded-xl py-2 px-3 text-xs font-bold text-white focus:outline-none focus:border-gold-500"
                           />
                         </div>
-
                         <div className="space-y-1">
                           <label className="text-[10px] text-gray-400 uppercase font-black tracking-widest ml-1">Intervalo</label>
                           <select
@@ -2063,7 +2768,7 @@ export default function AdminFinancial() {
                                 : 'bg-ink-900 border-white/5 text-gray-400 hover:text-white'
                             }`}
                           >
-                            Valor Total ({newPayable.qtd_parcelas}x de R$ {(Number(newPayable.valor || 0) / newPayable.qtd_parcelas).toFixed(2)})
+                            Valor Total ({newPayable.qtd_parcelas}x de {formatBRL(Number(newPayable.valor || 0) / newPayable.qtd_parcelas)})
                           </button>
                           <button
                             type="button"
@@ -2074,13 +2779,9 @@ export default function AdminFinancial() {
                                 : 'bg-ink-900 border-white/5 text-gray-400 hover:text-white'
                             }`}
                           >
-                            Por Parcela (Total R$ {(Number(newPayable.valor || 0) * newPayable.qtd_parcelas).toFixed(2)})
+                            Por Parcela (Total {formatBRL(Number(newPayable.valor || 0) * newPayable.qtd_parcelas)})
                           </button>
                         </div>
-                      </div>
-
-                      <div className="p-2.5 bg-gold-500/10 border border-gold-500/20 rounded-xl text-[11px] text-gold-400 leading-relaxed">
-                        💡 Serão gerados <strong>{newPayable.qtd_parcelas} títulos</strong> no Contas a Pagar: <em>"{newPayable.descricao || 'Despesa'} (1/{newPayable.qtd_parcelas})"</em> até <em>"({newPayable.qtd_parcelas}/{newPayable.qtd_parcelas})"</em> com vencimentos calculados a cada {newPayable.intervalo === 'mensal' ? 'mês' : newPayable.intervalo === 'quinzenal' ? '15 dias' : 'semana'}.
                       </div>
                     </motion.div>
                   )}
@@ -2090,14 +2791,14 @@ export default function AdminFinancial() {
                   <button
                     type="button"
                     onClick={() => setIsPayableModalOpen(false)}
-                    className="flex-1 bg-white/5 hover:bg-white/10 text-gray-400 font-bold py-3 rounded-xl uppercase tracking-wider text-xs border border-white/10"
+                    className="flex-1 bg-white/5 hover:bg-white/10 text-gray-400 font-bold py-3 rounded-xl uppercase tracking-wider text-xs border border-white/10 cursor-pointer"
                   >
                     Cancelar
                   </button>
                   <button
                     type="submit"
                     disabled={isSavingPayable}
-                    className="flex-1 bg-gold-500 hover:bg-gold-600 text-ink-950 font-black py-3 rounded-xl uppercase tracking-wider text-xs transition-all flex items-center justify-center gap-1.5"
+                    className="flex-1 bg-gold-500 hover:bg-gold-600 text-ink-950 font-black py-3 rounded-xl uppercase tracking-wider text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     {isSavingPayable ? <RefreshCcw className="w-3.5 h-3.5 animate-spin" /> : 'Lançar'}
                   </button>
@@ -2113,13 +2814,15 @@ export default function AdminFinancial() {
         {isReceivableModalOpen && (
           <div className="fixed inset-0 z-[150] flex items-center justify-center p-4">
             <div onClick={() => setIsReceivableModalOpen(false)} className="absolute inset-0 bg-black/80 backdrop-blur-sm" />
-            <motion.div 
-              initial={{ opacity: 0, scale: 0.95 }} 
-              animate={{ opacity: 1, scale: 1 }} 
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
               className="relative w-full max-w-md bg-ink-900 border border-white/10 rounded-[2.5rem] p-6 shadow-2xl overflow-y-auto max-h-[90vh]"
             >
-              <h3 className="text-lg font-display font-black text-white uppercase tracking-tight mb-6">Lançar Nova Receita (Contas a Receber)</h3>
+              <h3 className="text-lg font-display font-black text-white uppercase tracking-tight mb-6">
+                Lançar Nova Receita (Contas a Receber)
+              </h3>
 
               <form onSubmit={handleSaveReceivable} className="space-y-4">
                 <div className="space-y-1">
@@ -2202,14 +2905,14 @@ export default function AdminFinancial() {
                   <button
                     type="button"
                     onClick={() => setIsReceivableModalOpen(false)}
-                    className="flex-1 bg-white/5 hover:bg-white/10 text-gray-400 font-bold py-3 rounded-xl uppercase tracking-wider text-xs border border-white/10"
+                    className="flex-1 bg-white/5 hover:bg-white/10 text-gray-400 font-bold py-3 rounded-xl uppercase tracking-wider text-xs border border-white/10 cursor-pointer"
                   >
                     Cancelar
                   </button>
                   <button
                     type="submit"
                     disabled={isSavingReceivable}
-                    className="flex-1 bg-gold-500 hover:bg-gold-600 text-ink-950 font-black py-3 rounded-xl uppercase tracking-wider text-xs transition-all flex items-center justify-center gap-1.5"
+                    className="flex-1 bg-gold-500 hover:bg-gold-600 text-ink-950 font-black py-3 rounded-xl uppercase tracking-wider text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     {isSavingReceivable ? <RefreshCcw className="w-3.5 h-3.5 animate-spin" /> : 'Lançar'}
                   </button>
@@ -2237,8 +2940,6 @@ export default function AdminFinancial() {
           onConfirm={handleConfirmLiquidation}
         />
       )}
-
     </div>
   );
 }
-
