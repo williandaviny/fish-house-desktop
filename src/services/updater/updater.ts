@@ -5,11 +5,12 @@ export interface UpdateInfo {
   body?: string;
   downloadUrl?: string;
   publishedAt?: string;
+  error?: string;
 }
 
 declare const __APP_VERSION__: string | undefined;
 
-export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.5.9';
+export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.6.5';
 const GITHUB_REPO = 'williandaviny/fish-house-desktop';
 
 export class UpdaterService {
@@ -22,17 +23,22 @@ export class UpdaterService {
    */
   public static async checkForUpdates(): Promise<UpdateInfo> {
     try {
-      const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+      const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest?t=${Date.now()}`, {
+        cache: 'no-store',
         headers: {
           Accept: 'application/vnd.github.v3+json'
         }
       });
 
       if (!res.ok) {
+        const msg = res.status === 403
+          ? 'Limite temporário de consultas ao GitHub atingido. Tente novamente em alguns minutos.'
+          : `Falha ao consultar atualizações (HTTP ${res.status}).`;
         return {
           hasUpdate: false,
           currentVersion: APP_VERSION,
-          latestVersion: APP_VERSION
+          latestVersion: APP_VERSION,
+          error: msg
         };
       }
 
@@ -60,7 +66,8 @@ export class UpdaterService {
       return {
         hasUpdate: false,
         currentVersion: APP_VERSION,
-        latestVersion: APP_VERSION
+        latestVersion: APP_VERSION,
+        error: 'Sem conexão com o servidor de atualizações.'
       };
     }
   }

@@ -27,7 +27,8 @@ import {
   TrendingUp,
   FileSpreadsheet,
   Layers,
-  Globe
+  Globe,
+  RefreshCw
 } from 'lucide-react';
 import { Link, NavLink, useLocation, useNavigate, Outlet } from 'react-router-dom';
 import { motion, AnimatePresence } from 'motion/react';
@@ -36,6 +37,7 @@ import SyncStatusBadge from './SyncStatusBadge';
 import InitialSyncModal from './InitialSyncModal';
 import { UpdateModal } from './UpdateModal';
 import { isDesktop } from '../utils/isDesktop';
+import { APP_VERSION } from '../services/updater/updater';
 
 interface Notification {
   id: string;
@@ -61,6 +63,7 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
     }
   });
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [userEmail, setUserEmail] = useState<string>('');
@@ -102,14 +105,17 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
       }
     };
     const handleCustomFs = () => toggleFullscreen();
+    const handleCheckUpdateDone = () => setIsCheckingUpdate(false);
 
     window.addEventListener('fishhouse:toggle-sidebar', handleCustomSidebar);
     window.addEventListener('fishhouse:toggle-fullscreen', handleCustomFs);
+    window.addEventListener('fishhouse:check-update-done', handleCheckUpdateDone);
 
     return () => {
       document.removeEventListener('fullscreenchange', onFsChange);
       window.removeEventListener('fishhouse:toggle-sidebar', handleCustomSidebar);
       window.removeEventListener('fishhouse:toggle-fullscreen', handleCustomFs);
+      window.removeEventListener('fishhouse:check-update-done', handleCheckUpdateDone);
     };
   }, []);
 
@@ -378,6 +384,36 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
 
           {/* Footer actions */}
           <div className="p-3 border-t border-white/10 space-y-2">
+            {/* Verificar Atualização (Exclusivo Desktop) */}
+            {isDesktop && (
+              <button
+                onClick={() => {
+                  if (isCheckingUpdate) return;
+                  setIsCheckingUpdate(true);
+                  window.dispatchEvent(new CustomEvent('fishhouse:check-update'));
+                }}
+                disabled={isCheckingUpdate}
+                className={`w-full flex items-center ${isSidebarCollapsed ? 'justify-center py-2.5 px-0' : 'justify-between px-3 py-2.5'} rounded-xl text-gold-400 hover:text-gold-300 bg-gold-500/5 hover:bg-gold-500/15 border border-gold-500/20 transition-all text-left cursor-pointer disabled:opacity-60`}
+                title={`Verificar Atualização (Versão atual: v${APP_VERSION})`}
+              >
+                {isSidebarCollapsed ? (
+                  <RefreshCw className={`w-5 h-5 shrink-0 ${isCheckingUpdate ? 'animate-spin' : ''}`} />
+                ) : (
+                  <>
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <RefreshCw className={`w-4 h-4 shrink-0 ${isCheckingUpdate ? 'animate-spin' : ''}`} />
+                      <span className="font-bold text-xs uppercase tracking-wider truncate">
+                        {isCheckingUpdate ? 'Verificando...' : 'Verificar Atualização'}
+                      </span>
+                    </span>
+                    <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-gold-500/15 text-gold-300 shrink-0">
+                      v{APP_VERSION}
+                    </span>
+                  </>
+                )}
+              </button>
+            )}
+
             {/* Botão de Toggle Collapse para Desktop */}
             <button
               onClick={() => toggleSidebarCollapse()}

@@ -28,7 +28,31 @@ export const UpdateModal: React.FC = () => {
       }
     }, 3000);
 
-    return () => clearTimeout(timer);
+    const handleManualCheck = async () => {
+      try {
+        const info = await UpdaterService.checkForUpdates();
+        if (info.hasUpdate) {
+          sessionStorage.removeItem('fish_dismissed_update');
+          setUpdateInfo(info);
+          setModalOpen(true);
+        } else if (info.error) {
+          alert('Não foi possível verificar atualizações: ' + info.error);
+        } else {
+          alert(`✅ Seu aplicativo já está na versão mais recente (v${APP_VERSION})!`);
+        }
+      } catch (err: any) {
+        alert('Erro ao verificar atualizações: ' + (err?.message || 'Tente novamente.'));
+      } finally {
+        window.dispatchEvent(new CustomEvent('fishhouse:check-update-done'));
+      }
+    };
+
+    window.addEventListener('fishhouse:check-update', handleManualCheck);
+
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('fishhouse:check-update', handleManualCheck);
+    };
   }, []);
 
   const handleDismiss = () => {
