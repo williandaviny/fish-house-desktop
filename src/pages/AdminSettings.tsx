@@ -2165,7 +2165,7 @@ export default function AdminSettings() {
                           <input
                             type="text"
                             value={settings.whatsapp_evo_group_notifications?.resend_from_email || ''}
-                            placeholder="Ex: Fish House <noreply@peixariafishhouse.com.br>"
+                            placeholder="Ex: Fish House <noreply@mail.peixariafishhouse.com.br>"
                             onChange={e => setSettings({
                               ...settings,
                               whatsapp_evo_group_notifications: {

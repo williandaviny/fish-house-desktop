@@ -319,7 +319,7 @@ const handleSendEmail = async (req, res) => {
     }
 
     const apiKey = process.env.RESEND_API_KEY;
-    const primaryFrom = String(from || process.env.RESEND_FROM_EMAIL || 'Fish House <onboarding@resend.dev>').trim();
+    const primaryFrom = String(from || process.env.RESEND_FROM_EMAIL || 'Fish House <noreply@mail.peixariafishhouse.com.br>').trim();
     const fallbackFrom = process.env.RESEND_FALLBACK_FROM_EMAIL || 'Fish House <onboarding@resend.dev>';
 
     let subject = 'Notificação — Fish House';
