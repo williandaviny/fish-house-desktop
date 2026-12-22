@@ -240,7 +240,7 @@ const sendResendEmail = async ({ apiKey, from, fallbackFrom, to, subject, html, 
     if (shouldRetryWithFallbackSender(primary.error, from, fallbackFrom)) {
       const retry = await doSend(fallbackFrom);
       if (retry.error) {
-        return { ok: false, status: 400, error: retry.error.message };
+        return { ok: false, status: 400, error: `${primary.error.message} [Remetente: ${from}]` };
       }
       return { ok: true, data: retry.data, fallback: true };
     }
