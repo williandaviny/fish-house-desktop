@@ -183,6 +183,221 @@ app.options('/api/sefaz-dfe', handleSefazDfe);
 app.post('/api/sefaz-dfe', handleSefazDfe);
 app.get('/api/sefaz-dfe', handleSefazDfe);
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Serviço de E-mail Transacional via Resend (adaptado de Voortz DevKit)
+// ─────────────────────────────────────────────────────────────────────────────
+const escapeHtml = (value) =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const shouldRetryWithFallbackSender = (err, primaryFrom, fallbackFrom) => {
+  if (!err || !fallbackFrom || fallbackFrom === primaryFrom) return false;
+  const msg = String(err.message || '').toLowerCase();
+  const name = String(err.name || '').toLowerCase();
+  return msg.includes('domain') || msg.includes('verify') || name === 'validation_error';
+};
+
+const sendResendEmail = async ({ apiKey, from, fallbackFrom, to, subject, html, text }) => {
+  const cleanKey = String(apiKey || '').trim();
+  if (!cleanKey) {
+    return { ok: false, status: 503, error: 'RESEND_API_KEY não configurada nas variáveis de ambiente do servidor (EasyPanel).' };
+  }
+
+  const doSend = async (sender) => {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${cleanKey}`
+      },
+      body: JSON.stringify({
+        from: sender,
+        to: Array.isArray(to) ? to : [to],
+        subject,
+        html,
+        text: text || html.replace(/<[^>]*>?/gm, '')
+      })
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return {
+        data: null,
+        error: {
+          message: String(body.message || `HTTP ${response.status}`),
+          name: body.name ? String(body.name) : undefined
+        }
+      };
+    }
+    return { data: body, error: null };
+  };
+
+  const primary = await doSend(from);
+  if (primary.error) {
+    if (shouldRetryWithFallbackSender(primary.error, from, fallbackFrom)) {
+      const retry = await doSend(fallbackFrom);
+      if (retry.error) {
+        return { ok: false, status: 400, error: retry.error.message };
+      }
+      return { ok: true, data: retry.data, fallback: true };
+    }
+    return { ok: false, status: 400, error: primary.error.message };
+  }
+  return { ok: true, data: primary.data };
+};
+
+const verifySupabaseBearerToken = async (authHeader) => {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || 'https://mqktczeqkynqqgzkbrno.supabase.co';
+  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1xa3RjemVxa3lucXFnemticm5vIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQzMzI3MDUsImV4cCI6MjA5OTkwODcwNX0.vFo6S1aa1Uv2JsleRh50VkoL4aknzjepgUvqOI0frNY';
+
+  try {
+    const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'apikey': supabaseAnonKey
+      }
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+};
+
+const buildResendHtmlShell = (title, badge, contentHtml) => `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(title)}</title>
+</head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;background-color:#f1f5f9;color:#334155;margin:0;padding:24px;">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:20px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 10px 25px rgba(15,23,42,0.08);">
+    <div style="background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);padding:28px;text-align:center;">
+      <div style="display:inline-block;background:rgba(207,161,74,0.18);color:#facc15;font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:1.5px;padding:6px 14px;border-radius:9999px;margin-bottom:10px;">${escapeHtml(badge)}</div>
+      <h1 style="color:#ffffff;font-size:20px;margin:0;font-weight:800;">${escapeHtml(title)}</h1>
+    </div>
+    <div style="padding:28px;font-size:14px;line-height:1.6;color:#334155;">
+      ${contentHtml}
+    </div>
+    <div style="background:#f8fafc;padding:16px 28px;text-align:center;font-size:12px;color:#64748b;border-top:1px solid #e2e8f0;">
+      <strong>Fish House Peixaria Premium</strong> — Segurança &amp; Controle de Estoque
+    </div>
+  </div>
+</body>
+</html>`;
+
+const handleSendEmail = async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+
+  try {
+    const authUser = await verifySupabaseBearerToken(req.headers.authorization);
+    if (!authUser) {
+      return res.status(401).json({
+        success: false,
+        error: 'Sessão não autenticada. Faça login novamente no painel administrativo.'
+      });
+    }
+
+    const { type, to, from, payload } = req.body || {};
+    const cleanTo = String(to || '').trim();
+    if (!cleanTo || !cleanTo.includes('@')) {
+      return res.status(400).json({ success: false, error: 'E-mail de destino inválido.' });
+    }
+
+    const apiKey = process.env.RESEND_API_KEY;
+    const primaryFrom = String(from || process.env.RESEND_FROM_EMAIL || 'Fish House <onboarding@resend.dev>').trim();
+    const fallbackFrom = process.env.RESEND_FALLBACK_FROM_EMAIL || 'Fish House <onboarding@resend.dev>';
+
+    let subject = 'Notificação — Fish House';
+    let html = '';
+
+    if (type === 'stock_pin') {
+      const p = payload || {};
+      const typeLabels = {
+        ajuste_manual: 'Ajuste Manual',
+        perda_quebra: 'Perda ou Quebra',
+        descarte: 'Descarte / Desperdício'
+      };
+      const opLabel = p.mode === 'add' ? '(+) Entrada de Estoque' : '(-) Saída / Baixa de Estoque';
+      subject = `🔐 PIN de Autorização (${p.pin}) — Ajuste de Estoque Fish House`;
+      html = buildResendHtmlShell(
+        'Autorização de Ajuste de Estoque',
+        'SEGURANÇA · GERÊNCIA',
+        `
+          <p style="margin-top:0;">Foi solicitado um ajuste manual de estoque no sistema. Informe o PIN abaixo para autorizar a operação:</p>
+          <div style="background:#0f172a;border-radius:16px;padding:20px;text-align:center;margin:20px 0;">
+            <div style="font-size:11px;color:#94a3b8;text-transform:uppercase;letter-spacing:2px;font-weight:700;">PIN de Segurança</div>
+            <div style="font-size:36px;font-weight:900;letter-spacing:8px;color:#facc15;font-family:monospace;margin:8px 0;">${escapeHtml(p.pin)}</div>
+            <div style="font-size:11px;color:#cbd5e1;">Válido por 5 minutos</div>
+          </div>
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px;font-size:13px;">
+            <p style="margin:4px 0;"><strong>Produto:</strong> ${escapeHtml(p.productName)}</p>
+            <p style="margin:4px 0;"><strong>Local:</strong> ${escapeHtml(p.locationName)}</p>
+            <p style="margin:4px 0;"><strong>Operação:</strong> ${escapeHtml(opLabel)} — <strong>${escapeHtml(p.quantity)} ${escapeHtml(p.unit)}</strong></p>
+            <p style="margin:4px 0;"><strong>Tipo:</strong> ${escapeHtml(typeLabels[p.adjustType] || p.adjustType)}</p>
+            <p style="margin:4px 0;"><strong>Justificativa:</strong> ${escapeHtml(p.reason)}</p>
+            <p style="margin:4px 0;"><strong>Solicitante:</strong> ${escapeHtml(p.operatorEmail || authUser.email)}</p>
+          </div>
+        `
+      );
+    } else if (type === 'test_email') {
+      subject = '🧪 Teste de Integração Resend — Fish House';
+      html = buildResendHtmlShell(
+        'Teste de Envio via Resend',
+        'INTEGRAÇÃO ATIVA',
+        `
+          <p style="margin-top:0;">Parabéns! O envio transacional via <strong>Resend</strong> está configurado e funcionando corretamente.</p>
+          <p>A partir de agora, os códigos PIN de autorização para ajuste manual de estoque serão entregues neste e-mail com segurança e rapidez.</p>
+        `
+      );
+    } else {
+      return res.status(400).json({ success: false, error: 'Tipo de e-mail não suportado.' });
+    }
+
+    const result = await sendResendEmail({
+      apiKey,
+      from: primaryFrom,
+      fallbackFrom,
+      to: cleanTo,
+      subject,
+      html
+    });
+
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ success: false, error: result.error });
+    }
+
+    return res.json({
+      success: true,
+      id: result.data?.id || null,
+      fallback: !!result.fallback
+    });
+  } catch (error) {
+    console.error('[Resend Email Error]:', error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || 'Erro interno ao enviar e-mail.'
+    });
+  }
+};
+
+app.options('/api/send-email', handleSendEmail);
+app.post('/api/send-email', handleSendEmail);
+
 // Servir imagens já cacheadas em disco com maxAge de 1 ano
 app.use('/storage', express.static(path.join(__dirname, 'storage_cache'), {
   maxAge: '31536000',

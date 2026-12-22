@@ -16,7 +16,10 @@ export interface WhatsAppSettings {
     delivered: boolean;
     canceled: boolean;
     manager_whatsapp?: string;
+    manager_email?: string;
     stock_pin_enabled?: boolean;
+    stock_pin_channel?: 'email' | 'whatsapp';
+    resend_from_email?: string;
   };
 }
 

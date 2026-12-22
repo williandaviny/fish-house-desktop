@@ -27,6 +27,7 @@ import { getOptimizedImageUrl } from '../utils/image';
 import { useScale } from '../services/scale/useScale';
 import { localDb } from '../services/local/localDb';
 import { getWhatsAppSettings, sendStockAdjustmentPin } from '../utils/whatsapp';
+import { sendStockAdjustmentPinByEmail } from '../services/email/emailService';
 
 type Product = {
   id: string;
@@ -101,13 +102,14 @@ export default function AdminInventory() {
   const [adjustReason, setAdjustReason] = useState('');
   const [isSubmittingAdjust, setIsSubmittingAdjust] = useState(false);
 
-  // Security PIN Verification State (WhatsApp Manager Approval)
+  // Security PIN Verification State (Email/WhatsApp Manager Approval)
   const [isPinModalOpen, setIsPinModalOpen] = useState(false);
   const [generatedPin, setGeneratedPin] = useState('');
   const [pinExpiresAt, setPinExpiresAt] = useState<number>(0);
   const [enteredPin, setEnteredPin] = useState('');
   const [pinError, setPinError] = useState('');
-  const [maskedManagerPhone, setMaskedManagerPhone] = useState('');
+  const [maskedManagerTarget, setMaskedManagerTarget] = useState('');
+  const [pinChannelUsed, setPinChannelUsed] = useState<'email' | 'whatsapp'>('email');
   const [isSendingPin, setIsSendingPin] = useState(false);
   const [pinUnlockedUntil, setPinUnlockedUntil] = useState<number>(() => {
     try {
@@ -529,8 +531,15 @@ export default function AdminInventory() {
     setIsSendingPin(true);
     setPinError('');
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const res = await sendStockAdjustmentPin({
+      const [{ data: { user } }, wpSettings] = await Promise.all([
+        supabase.auth.getUser(),
+        getWhatsAppSettings()
+      ]);
+
+      const channel: 'email' | 'whatsapp' = wpSettings?.whatsapp_evo_group_notifications?.stock_pin_channel || 'email';
+      setPinChannelUsed(channel);
+
+      const commonPayload = {
         productName: prod?.name || 'Produto',
         locationName: loc?.nome || 'Estoque',
         mode: adjustMode,
@@ -540,17 +549,27 @@ export default function AdminInventory() {
         reason: adjustReason.trim(),
         operatorEmail: user?.email,
         pin: newPin
-      });
+      };
 
-      if (!res.sent) {
-        showNotification('error', res.error || 'Falha ao enviar PIN para o WhatsApp da gerente.');
-        return false;
+      if (channel === 'whatsapp') {
+        const res = await sendStockAdjustmentPin(commonPayload);
+        if (!res.sent) {
+          showNotification('error', res.error || 'Falha ao enviar PIN para o WhatsApp da gerente.');
+          return false;
+        }
+        setMaskedManagerTarget(res.maskedPhone || '');
+      } else {
+        const res = await sendStockAdjustmentPinByEmail(commonPayload);
+        if (!res.sent) {
+          showNotification('error', res.error || 'Falha ao enviar PIN para o e-mail da gerente.');
+          return false;
+        }
+        setMaskedManagerTarget(res.maskedTarget || '');
       }
 
       setGeneratedPin(newPin);
       setPinExpiresAt(Date.now() + 5 * 60 * 1000);
       setEnteredPin('');
-      setMaskedManagerPhone(res.maskedPhone || '');
       setIsPinModalOpen(true);
       return true;
     } finally {
@@ -599,7 +618,7 @@ export default function AdminInventory() {
     setPinError('');
 
     if (!enteredPin.trim()) {
-      setPinError('Digite o PIN de 6 dígitos enviado para o WhatsApp da gerente.');
+      setPinError(`Digite o PIN de 6 dígitos enviado para o ${pinChannelUsed === 'email' ? 'e-mail' : 'WhatsApp'} da gerente.`);
       return;
     }
     if (Date.now() > pinExpiresAt) {
@@ -607,7 +626,7 @@ export default function AdminInventory() {
       return;
     }
     if (enteredPin.trim() !== generatedPin) {
-      setPinError('PIN incorreto. Verifique o código no WhatsApp da gerente.');
+      setPinError(`PIN incorreto. Verifique o código no ${pinChannelUsed === 'email' ? 'e-mail' : 'WhatsApp'} da gerente.`);
       return;
     }
 
@@ -625,8 +644,9 @@ export default function AdminInventory() {
     const qtyNum = Number(adjustQty);
     if (!adjustProduct || !adjustLocation || qtyNum <= 0) return;
 
+    const authTag = pinChannelUsed === 'email' ? '[PIN E-mail Autorizado]' : '[PIN WhatsApp Autorizado]';
     const reasonText = (adjustReason.trim() || `Ajuste manual (${adjustMode === 'add' ? 'Entrada' : 'Saída'})`) +
-      (authorizedByPin ? ' [PIN WhatsApp Autorizado]' : '');
+      (authorizedByPin ? ` ${authTag}` : '');
 
     setIsSubmittingAdjust(true);
     try {
@@ -1280,7 +1300,7 @@ export default function AdminInventory() {
                     className="w-full bg-gold-500 hover:bg-gold-600 disabled:opacity-50 text-ink-950 font-black py-4 rounded-2xl uppercase tracking-widest text-xs transition-all shadow-lg shadow-gold-500/10 flex items-center justify-center gap-2 cursor-pointer"
                   >
                     {isSubmittingAdjust || isSendingPin ? (
-                      <><RefreshCcw className="w-4.5 h-4.5 animate-spin" /> {isSendingPin ? 'Enviando PIN para WhatsApp...' : 'Salvando...'}</>
+                      <><RefreshCcw className="w-4.5 h-4.5 animate-spin" /> {isSendingPin ? 'Enviando PIN para Gerência...' : 'Salvando...'}</>
                     ) : (
                       <><Lock className="w-4 h-4" /> Registrar Ajuste no Estoque</>
                     )}
@@ -1533,7 +1553,7 @@ export default function AdminInventory() {
                     PIN de Segurança
                   </h3>
                   <p className="text-xs text-gray-400">
-                    Autorização enviada ao WhatsApp {maskedManagerPhone ? `(${maskedManagerPhone})` : 'da gerente'}
+                    Autorização enviada ao {pinChannelUsed === 'email' ? 'e-mail' : 'WhatsApp'} {maskedManagerTarget ? `(${maskedManagerTarget})` : 'da gerente'}
                   </p>
                 </div>
               </div>

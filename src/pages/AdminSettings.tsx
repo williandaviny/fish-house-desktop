@@ -102,7 +102,10 @@ type SiteSettings = {
     delivered: boolean;
     canceled: boolean;
     manager_whatsapp?: string;
+    manager_email?: string;
     stock_pin_enabled?: boolean;
+    stock_pin_channel?: 'email' | 'whatsapp';
+    resend_from_email?: string;
   };
   nfe_io_api_key?: string;
   nfe_io_company_id?: string;
@@ -123,9 +126,10 @@ export default function AdminSettings() {
   const [deliveryZones, setDeliveryZones] = useState<DeliveryZone[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [activeTab, setActiveTab] = useState<'general' | 'schedule' | 'catalog' | 'delivery' | 'tracking' | 'payment' | 'whatsapp' | 'printer' | 'fiscal' | 'scale' | 'desktop'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'schedule' | 'catalog' | 'delivery' | 'tracking' | 'payment' | 'whatsapp' | 'email' | 'printer' | 'fiscal' | 'scale' | 'desktop'>('general');
   const [testNumber, setTestNumber] = useState('');
   const [testingConnection, setTestingConnection] = useState(false);
+  const [testingEmail, setTestingEmail] = useState(false);
   const [newCategory, setNewCategory] = useState('');
   const [newZone, setNewZone] = useState({ neighborhood_name: '', fee: 0 });
   const [newSpecialDate, setNewSpecialDate] = useState<SpecialDate>({
@@ -649,6 +653,7 @@ export default function AdminSettings() {
     { id: 'tracking', name: 'Tracking (Ads)', icon: BarChart3 },
     { id: 'payment', name: 'Pagamentos', icon: CreditCard },
     { id: 'whatsapp', name: 'WhatsApp', icon: MessageCircle },
+    { id: 'email', name: 'E-mail & PIN (Resend)', icon: Mail },
     { id: 'printer', name: 'Etiqueta/Comanda', icon: Printer },
     { id: 'fiscal', name: 'Fiscal (NFe.io)', icon: FileText },
     { id: 'scale', name: 'Balança', icon: Barcode },
@@ -1941,58 +1946,28 @@ export default function AdminSettings() {
                     </div>
                   </div>
 
-                  {/* Segurança & PIN de Estoque (WhatsApp da Gerente) */}
-                  <div className="pt-6 border-t border-white/5 space-y-6">
+                  {/* Segurança & PIN de Estoque */}
+                  <div className="pt-6 border-t border-white/5 space-y-4">
                     <h4 className="text-sm font-black text-white uppercase tracking-widest flex items-center gap-2">
                       🔐 PIN de Segurança para Ajuste de Estoque (Gerência)
                     </h4>
 
-                    <div className="bg-white/5 rounded-3xl border border-white/10 p-6 space-y-5">
-                      <div className="flex items-center justify-between gap-4">
-                        <div>
-                          <p className="text-xs font-black text-white uppercase tracking-wider">Exigir PIN via WhatsApp no Ajuste Manual</p>
-                          <p className="text-[11px] text-gray-400 mt-0.5">
-                            Ao lançar um ajuste manual de estoque, um PIN de 6 dígitos será enviado para o WhatsApp da gerente aprovar.
-                          </p>
-                        </div>
-                        <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                          <input
-                            type="checkbox"
-                            checked={settings.whatsapp_evo_group_notifications?.stock_pin_enabled ?? true}
-                            onChange={e => setSettings({
-                              ...settings,
-                              whatsapp_evo_group_notifications: {
-                                ...settings.whatsapp_evo_group_notifications!,
-                                stock_pin_enabled: e.target.checked
-                              }
-                            })}
-                            className="sr-only peer"
-                          />
-                          <div className="w-11 h-6 bg-white/5 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-gray-500 peer-checked:after:bg-gold-500 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-gold-500/20" />
-                        </label>
-                      </div>
-
-                      <div className="space-y-2">
-                        <label className="text-[10px] text-gray-500 font-black uppercase tracking-[0.2em] ml-1">
-                          WhatsApp da Gerente (com DDD - Somente Números)
-                        </label>
-                        <input
-                          type="text"
-                          value={settings.whatsapp_evo_group_notifications?.manager_whatsapp || ''}
-                          placeholder="Ex: 47999999999"
-                          onChange={e => setSettings({
-                            ...settings,
-                            whatsapp_evo_group_notifications: {
-                              ...settings.whatsapp_evo_group_notifications!,
-                              manager_whatsapp: e.target.value.replace(/\D/g, '')
-                            }
-                          })}
-                          className="w-full bg-ink-950 border border-white/10 rounded-2xl p-4 text-white focus:border-gold-500 transition-all outline-none font-mono text-sm"
-                        />
-                        <p className="text-[10px] text-gray-500">
-                          Número que receberá o código PIN de autorização sempre que alguém tentar ajustar o estoque manualmente.
+                    <div className="bg-white/5 rounded-3xl border border-white/10 p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                      <div>
+                        <p className="text-xs font-black text-white uppercase tracking-wider">
+                          Canal atual: {(settings.whatsapp_evo_group_notifications?.stock_pin_channel || 'email') === 'email' ? '📧 E-mail (Resend)' : '📱 WhatsApp (Evolution API)'}
+                        </p>
+                        <p className="text-[11px] text-gray-400 mt-0.5">
+                          O envio do PIN por E-mail (Resend) ou WhatsApp pode ser configurado na aba <strong>E-mail &amp; PIN (Resend)</strong>.
                         </p>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('email')}
+                        className="px-4 py-2.5 bg-gold-500/15 hover:bg-gold-500/25 text-gold-400 border border-gold-500/30 rounded-xl text-xs font-black uppercase tracking-wider transition-all shrink-0 cursor-pointer"
+                      >
+                        Configurar E-mail &amp; PIN →
+                      </button>
                     </div>
                   </div>
 
@@ -2022,6 +1997,218 @@ export default function AdminSettings() {
                         Enviar Mensagem de Teste
                       </button>
                     </div>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {activeTab === 'email' && (
+              <motion.div
+                key="email"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -10 }}
+                className="space-y-8"
+              >
+                <div className="space-y-6">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <Mail className="w-6 h-6 text-gold-500" />
+                      <div>
+                        <h3 className="text-lg font-bold text-white uppercase tracking-tight">E-mail Transacional (Resend) &amp; PIN de Segurança</h3>
+                        <p className="text-xs text-gray-400">Envio rápido de códigos PIN de autorização para ajuste manual de estoque.</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Ativar / Desativar PIN */}
+                  <div className="bg-white/5 rounded-3xl border border-white/10 p-6 space-y-6">
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <p className="text-xs font-black text-white uppercase tracking-wider">Exigir PIN de Segurança no Ajuste Manual de Estoque</p>
+                        <p className="text-[11px] text-gray-400 mt-0.5">
+                          Libera a sessão por 15 minutos após a validação do PIN de 6 dígitos pela gerência.
+                        </p>
+                      </div>
+                      <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={settings.whatsapp_evo_group_notifications?.stock_pin_enabled ?? true}
+                          onChange={e => setSettings({
+                            ...settings,
+                            whatsapp_evo_group_notifications: {
+                              ...settings.whatsapp_evo_group_notifications!,
+                              stock_pin_enabled: e.target.checked
+                            }
+                          })}
+                          className="sr-only peer"
+                        />
+                        <div className="w-11 h-6 bg-white/5 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-gray-500 peer-checked:after:bg-gold-500 after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-gold-500/20" />
+                      </label>
+                    </div>
+
+                    {/* Canal do PIN */}
+                    <div className="space-y-2 pt-4 border-t border-white/5">
+                      <label className="text-[10px] text-gray-400 font-black uppercase tracking-[0.2em] ml-1">
+                        Canal de Envio do PIN
+                      </label>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setSettings({
+                            ...settings,
+                            whatsapp_evo_group_notifications: {
+                              ...settings.whatsapp_evo_group_notifications!,
+                              stock_pin_channel: 'email'
+                            }
+                          })}
+                          className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                            (settings.whatsapp_evo_group_notifications?.stock_pin_channel || 'email') === 'email'
+                              ? 'bg-gold-500/15 border-gold-500 text-white'
+                              : 'bg-ink-950 border-white/10 text-gray-400 hover:text-white'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                              <Mail className="w-4 h-4 text-gold-400" /> E-mail (Resend)
+                            </span>
+                            <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400">
+                              Recomendado
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-gray-400">Entrega instantânea via API HTTPS sem depender de WhatsApp conectado.</p>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setSettings({
+                            ...settings,
+                            whatsapp_evo_group_notifications: {
+                              ...settings.whatsapp_evo_group_notifications!,
+                              stock_pin_channel: 'whatsapp'
+                            }
+                          })}
+                          className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                            settings.whatsapp_evo_group_notifications?.stock_pin_channel === 'whatsapp'
+                              ? 'bg-green-500/15 border-green-500 text-white'
+                              : 'bg-ink-950 border-white/10 text-gray-400 hover:text-white'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                              <MessageCircle className="w-4 h-4 text-green-400" /> WhatsApp (Evolution API)
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-gray-400">Envia o PIN via instância Evolution API configurada na aba WhatsApp.</p>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Campos de Destino */}
+                    {(settings.whatsapp_evo_group_notifications?.stock_pin_channel || 'email') === 'email' ? (
+                      <div className="space-y-4 pt-4 border-t border-white/5">
+                        <div className="space-y-2">
+                          <label className="text-[10px] text-gray-400 font-black uppercase tracking-[0.2em] ml-1">
+                            E-mail da Gerente (Recebe o PIN)
+                          </label>
+                          <div className="flex flex-col md:flex-row gap-3">
+                            <input
+                              type="email"
+                              value={settings.whatsapp_evo_group_notifications?.manager_email || ''}
+                              placeholder="Ex: gerente@peixariafishhouse.com.br"
+                              onChange={e => setSettings({
+                                ...settings,
+                                whatsapp_evo_group_notifications: {
+                                  ...settings.whatsapp_evo_group_notifications!,
+                                  manager_email: e.target.value.trim()
+                                }
+                              })}
+                              className="flex-1 bg-ink-950 border border-white/10 rounded-2xl p-4 text-white focus:border-gold-500 transition-all outline-none text-sm"
+                            />
+                            <button
+                              type="button"
+                              disabled={testingEmail}
+                              onClick={async () => {
+                                const emailTo = (settings.whatsapp_evo_group_notifications?.manager_email || '').trim();
+                                if (!emailTo || !emailTo.includes('@')) {
+                                  alert('Digite um e-mail válido da gerente antes de testar.');
+                                  return;
+                                }
+                                setTestingEmail(true);
+                                try {
+                                  const { sendTestResendEmail } = await import('../services/email/emailService');
+                                  const res = await sendTestResendEmail(emailTo, settings.whatsapp_evo_group_notifications?.resend_from_email);
+                                  if (res.ok) {
+                                    alert(
+                                      `✅ E-mail de teste enviado para ${emailTo} com sucesso!` +
+                                      (res.fallback ? '\n(Obs: usado remetente fallback onboarding@resend.dev enquanto o domínio próprio não está verificado.)' : '')
+                                    );
+                                  } else {
+                                    alert('❌ Falha no envio via Resend: ' + (res.error || 'Erro desconhecido'));
+                                  }
+                                } finally {
+                                  setTestingEmail(false);
+                                }
+                              }}
+                              className="bg-gold-500 hover:bg-gold-600 disabled:opacity-50 text-ink-950 px-6 py-4 rounded-2xl font-black uppercase tracking-wider text-xs transition-all flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+                            >
+                              {testingEmail ? <RefreshCcw className="w-4 h-4 animate-spin" /> : <Mail className="w-4 h-4" />}
+                              Testar Envio Resend
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          <label className="text-[10px] text-gray-500 font-black uppercase tracking-[0.2em] ml-1">
+                            Remetente Personalizado (From) — Opcional
+                          </label>
+                          <input
+                            type="text"
+                            value={settings.whatsapp_evo_group_notifications?.resend_from_email || ''}
+                            placeholder="Ex: Fish House <noreply@peixariafishhouse.com.br>"
+                            onChange={e => setSettings({
+                              ...settings,
+                              whatsapp_evo_group_notifications: {
+                                ...settings.whatsapp_evo_group_notifications!,
+                                resend_from_email: e.target.value
+                              }
+                            })}
+                            className="w-full bg-ink-950 border border-white/10 rounded-2xl p-4 text-white focus:border-gold-500 transition-all outline-none text-sm font-mono"
+                          />
+                          <p className="text-[10px] text-gray-500">
+                            Se o domínio ainda não estiver verificado no Resend, o sistema usa automaticamente <code>onboarding@resend.dev</code> (nesse modo de teste o Resend entrega apenas para o mesmo e-mail cadastrado na conta do Resend).
+                          </p>
+                        </div>
+
+                        <div className="p-4 rounded-2xl bg-blue-500/10 border border-blue-500/20 text-xs text-blue-200 space-y-1.5">
+                          <p className="font-bold text-white flex items-center gap-1.5">
+                            <ShieldCheck className="w-4 h-4 text-blue-400" /> Configuração da Chave no Servidor (EasyPanel)
+                          </p>
+                          <p className="text-[11px] text-blue-200/80 leading-relaxed">
+                            Para manter a chave secreta protegida, adicione a variável <code className="bg-black/40 px-1.5 py-0.5 rounded font-mono text-gold-300">RESEND_API_KEY</code> nas Variáveis de Ambiente do serviço no <strong>EasyPanel</strong> (e clique em Salvar/Reimplantar). Lembre também de clicar em <strong>Salvar Alterações</strong> acima após informar o e-mail da gerente.
+                          </p>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2 pt-4 border-t border-white/5">
+                        <label className="text-[10px] text-gray-400 font-black uppercase tracking-[0.2em] ml-1">
+                          WhatsApp da Gerente (com DDD - Somente Números)
+                        </label>
+                        <input
+                          type="text"
+                          value={settings.whatsapp_evo_group_notifications?.manager_whatsapp || ''}
+                          placeholder="Ex: 47999999999"
+                          onChange={e => setSettings({
+                            ...settings,
+                            whatsapp_evo_group_notifications: {
+                              ...settings.whatsapp_evo_group_notifications!,
+                              manager_whatsapp: e.target.value.replace(/\D/g, '')
+                            }
+                          })}
+                          className="w-full bg-ink-950 border border-white/10 rounded-2xl p-4 text-white focus:border-gold-500 transition-all outline-none font-mono text-sm"
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
               </motion.div>
