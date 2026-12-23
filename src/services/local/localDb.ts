@@ -2,7 +2,7 @@ import { supabase } from '../../lib/supabase';
 
 export interface LocalSyncItem {
   id: string;
-  type: 'sale' | 'product_update' | 'caixa_open' | 'caixa_close' | 'stock_movement';
+  type: 'sale' | 'product_update' | 'product_delete' | 'caixa_open' | 'caixa_close' | 'stock_movement';
   payload: any;
   created_at: string;
 }
@@ -45,6 +45,12 @@ function setItem<T>(key: string, value: T): void {
   }
 }
 
+function emitProductsUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('fishhouse:products-updated'));
+  }
+}
+
 export const localDb = {
   // --- PRODUTOS ---
   getProducts(): any[] {
@@ -53,9 +59,10 @@ export const localDb = {
 
   setProducts(products: any[]): void {
     setItem(STORAGE_KEYS.PRODUCTS, products);
+    emitProductsUpdated();
   },
 
-  saveProduct(product: any, shouldEnqueue = false): void {
+  saveProduct(product: any, shouldEnqueue = false, action?: 'insert' | 'update'): void {
     const list = this.getProducts();
     const idx = list.findIndex(p => p.id === product.id);
     if (idx >= 0) {
@@ -68,10 +75,15 @@ export const localDb = {
       this.enqueueSync({
         id: `prod_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         type: 'product_update',
-        payload: product,
+        payload: { ...product, ...(action ? { action } : {}) },
         created_at: new Date().toISOString()
       });
     }
+  },
+
+  removeProduct(id: string): void {
+    const list = this.getProducts().filter(p => p.id !== id);
+    this.setProducts(list);
   },
 
   updateProduct(id: string, updates: Partial<any>, shouldEnqueue = false): void {
@@ -232,10 +244,15 @@ export const localDb = {
 
   enqueueSync(item: LocalSyncItem | any): void {
     const queue = this.getSyncQueue();
+    const basePayload = item.payload || item.data || item;
+    const finalPayload =
+      item.action && basePayload && typeof basePayload === 'object' && !('action' in basePayload)
+        ? { ...basePayload, action: item.action }
+        : basePayload;
     const formattedItem: LocalSyncItem = {
       id: item.id || `sync_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       type: item.type || (item.table === 'products' ? 'product_update' : 'sale'),
-      payload: item.payload || item.data || item,
+      payload: finalPayload,
       created_at: item.created_at || new Date().toISOString()
     };
     queue.push(formattedItem);

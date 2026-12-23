@@ -225,6 +225,14 @@ export default function PDV() {
   }, []);
 
   useEffect(() => {
+    const handleProductsUpdated = () => {
+      fetchProducts();
+    };
+    window.addEventListener('fishhouse:products-updated', handleProductsUpdated);
+    return () => window.removeEventListener('fishhouse:products-updated', handleProductsUpdated);
+  }, []);
+
+  useEffect(() => {
     // Barcode scanner logic
     const handleGlobalScan = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
@@ -407,18 +415,36 @@ export default function PDV() {
   };
 
   const fetchProducts = async () => {
-    const local = localDb.getProducts();
-    if (local && local.length > 0) {
-      setProducts(local as any);
-      setFilteredProducts(local as any);
-    } else {
-      // Primeira instalacao: baixa catalogo completo da nuvem
-      const res = await syncEngine.downloadInitialCatalog();
+    if (isDesktop) {
+      const local = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
+      if (local.length > 0) {
+        setProducts(local as any);
+        setFilteredProducts(local as any);
+        return;
+      }
+      // Primeira instalação: baixa catálogo completo da nuvem apenas se local estiver vazio
+      const res = await syncEngine.downloadInitialCatalog(false);
       if (res.success) {
-        const fresh = localDb.getProducts();
+        const fresh = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
         setProducts(fresh as any);
         setFilteredProducts(fresh as any);
       }
+      return;
+    }
+
+    // Versão Web: consulta sempre o Supabase (sem re-emitir evento para evitar loop)
+    try {
+      const { data, error } = await supabase
+        .from('products')
+        .select('*')
+        .order('name');
+      if (!error && data) {
+        const activeOnly = data.filter((p: any) => p.is_deleted !== true);
+        setProducts(activeOnly as any);
+        setFilteredProducts(activeOnly as any);
+      }
+    } catch (e) {
+      console.warn('[PDV Web] Falha ao buscar produtos no Supabase:', e);
     }
   };
 
@@ -1044,7 +1070,9 @@ export default function PDV() {
     if (cleanSearch) {
       result = result.filter(p => 
         normalize(p.name).includes(cleanSearch) || 
-        p.barcode?.includes(cleanSearch)
+        (p.barcode && p.barcode.includes(cleanSearch)) ||
+        (p.plu_codigo && p.plu_codigo.includes(cleanSearch)) ||
+        (p.codigo_interno && normalize(p.codigo_interno).includes(cleanSearch))
       );
     }
     if (selectedCategory !== 'all') {

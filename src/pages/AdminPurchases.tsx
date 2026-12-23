@@ -21,6 +21,9 @@ import {
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { localDb } from '../services/local/localDb';
+import { syncEngine } from '../services/local/syncEngine';
+import { isDesktop } from '../utils/isDesktop';
+import { findBestMatchingProduct, sanitizeProductPayload } from '../utils/productMatcher';
 import { sefazService } from '../services/fiscal/sefazService';
 import { motion, AnimatePresence } from 'motion/react';
 import { useScale } from '../services/scale/useScale';
@@ -239,23 +242,26 @@ export default function AdminPurchases() {
       const costVal = Number(newProductForm.custo_medio) || 0;
       const priceVal = Number(newProductForm.price) || (costVal > 0 ? Number((costVal * 1.4).toFixed(2)) : 0);
 
-      const productPayload = {
-        name: newProductForm.name.trim(),
-        category: newProductForm.category,
-        unit: newProductForm.unit,
-        barcode: newProductForm.barcode.trim() || null,
-        custo_medio: costVal,
-        price: priceVal,
-        ncm: (newProductForm.ncm || '03028990').replace(/\D/g, '') || '03028990',
-        cfop: (newProductForm.cfop || '5102').replace(/\D/g, '') || '5102',
-        stock: 0,
-        is_available: true,
-        is_deleted: false
-      };
+      const productPayload = sanitizeProductPayload(
+        {
+          name: newProductForm.name.trim(),
+          category: newProductForm.category,
+          unit: newProductForm.unit,
+          barcode: newProductForm.barcode.trim() || null,
+          custo_medio: costVal,
+          price: priceVal,
+          ncm: (newProductForm.ncm || '03028990').replace(/\D/g, '') || '03028990',
+          cfop: (newProductForm.cfop || '5102').replace(/\D/g, '') || '5102',
+          stock: 0,
+          is_available: true,
+          is_deleted: false
+        },
+        { includeId: false }
+      );
 
       const data = await insertProductResilient(productPayload);
 
-      // Salva no localDb e adiciona à lista
+      // Salva no localDb (emite evento para atualizar PDV instantaneamente)
       localDb.saveProduct(data, false);
       setProducts(prev => [...prev, data].sort((a, b) => a.name.localeCompare(b.name)));
 
@@ -297,38 +303,63 @@ export default function AdminPurchases() {
     try {
       const createdProducts: Product[] = [];
       const newMappings: Record<string, string> = {};
+      const pool: any[] = [...products];
+      let autoLinkedCount = 0;
 
       for (const item of unmappedItems) {
-        // Verifica se já criamos um produto com mesmo cProd/xProd neste lote
+        // Verifica se já criamos um produto com mesmo cProd neste lote
         if (newMappings[item.cProd]) continue;
+
+        // Antes de criar, verifica match inteligente contra produtos existentes + criados neste lote
+        const existingMatch = findBestMatchingProduct(
+          { cProd: item.cProd, cEAN: item.cEAN, xProd: item.xProd },
+          pool,
+          undefined,
+          0.80
+        );
+        if (existingMatch) {
+          newMappings[item.cProd] = existingMatch.product.id;
+          autoLinkedCount++;
+          continue;
+        }
 
         const cleanEan = item.cEAN && item.cEAN !== 'SEM GTIN' && item.cEAN !== '0' ? item.cEAN.trim() : null;
         const rawCost = Number(item.vUnCom) || 0;
         const suggestedPrice = rawCost > 0 ? Number((rawCost * 1.4).toFixed(2)) : 0;
 
-        const payload = {
-          name: item.xProd.trim(),
-          category: guessCategoryFromName(item.xProd),
-          unit: normalizeProductUnit(item.uCom),
-          barcode: cleanEan,
-          custo_medio: rawCost,
-          price: suggestedPrice,
-          ncm: (item.ncm || '03028990').replace(/\D/g, '') || '03028990',
-          cfop: '5102',
-          stock: 0,
-          is_available: true,
-          is_deleted: false
-        };
+        const payload = sanitizeProductPayload(
+          {
+            name: item.xProd.trim(),
+            category: guessCategoryFromName(item.xProd),
+            unit: normalizeProductUnit(item.uCom),
+            barcode: cleanEan,
+            custo_medio: rawCost,
+            price: suggestedPrice,
+            ncm: (item.ncm || '03028990').replace(/\D/g, '') || '03028990',
+            cfop: '5102',
+            stock: 0,
+            is_available: true,
+            is_deleted: false
+          },
+          { includeId: false }
+        );
 
         const saved = await insertProductResilient(payload);
         localDb.saveProduct(saved, false);
         createdProducts.push(saved);
+        pool.push(saved);
         newMappings[item.cProd] = saved.id;
       }
 
-      setProducts(prev => [...prev, ...createdProducts].sort((a, b) => a.name.localeCompare(b.name)));
+      if (createdProducts.length > 0) {
+        setProducts(prev => [...prev, ...createdProducts].sort((a, b) => a.name.localeCompare(b.name)));
+      }
       setMappedProducts(prev => ({ ...prev, ...newMappings }));
-      showNotification('success', `⚡ ${createdProducts.length} produto(s) novo(s) cadastrado(s) e vinculado(s) à nota automaticamente!`);
+      showNotification(
+        'success',
+        `⚡ ${createdProducts.length} produto(s) novo(s) cadastrado(s)` +
+          (autoLinkedCount > 0 ? ` e ${autoLinkedCount} já existente(s) vinculado(s) automaticamente (evitou duplicar)!` : ' e vinculado(s) à nota automaticamente!')
+      );
     } catch (err: any) {
       console.error(err);
       showNotification('error', 'Erro ao cadastrar produtos da nota: ' + err.message);
@@ -616,32 +647,17 @@ export default function AdminPurchases() {
             .eq('fornecedor_id', matchedSup.id);
 
           parsed.itens.forEach(item => {
-            const dbMatch = mappings?.find(m => m.codigo_fornecedor === item.cProd);
-            if (dbMatch) {
-              initialMap[item.cProd] = dbMatch.produto_id;
-              return;
+            const match = findBestMatchingProduct(item, products as any, mappings || [], 0.80);
+            if (match) {
+              initialMap[item.cProd] = match.product.id;
             }
-            if (item.cEAN && item.cEAN !== 'SEM GTIN' && item.cEAN !== '0') {
-              const eanMatch = products.find(p => p.barcode === item.cEAN);
-              if (eanMatch) {
-                initialMap[item.cProd] = eanMatch.id;
-                return;
-              }
-            }
-            const nameMatch = products.find(p => p.name.trim().toLowerCase() === item.xProd.trim().toLowerCase());
-            if (nameMatch) initialMap[item.cProd] = nameMatch.id;
           });
         } else {
           parsed.itens.forEach(item => {
-            if (item.cEAN && item.cEAN !== 'SEM GTIN' && item.cEAN !== '0') {
-              const eanMatch = products.find(p => p.barcode === item.cEAN);
-              if (eanMatch) {
-                initialMap[item.cProd] = eanMatch.id;
-                return;
-              }
+            const match = findBestMatchingProduct(item, products as any, undefined, 0.80);
+            if (match) {
+              initialMap[item.cProd] = match.product.id;
             }
-            const nameMatch = products.find(p => p.name.trim().toLowerCase() === item.xProd.trim().toLowerCase());
-            if (nameMatch) initialMap[item.cProd] = nameMatch.id;
           });
         }
 
@@ -717,13 +733,24 @@ export default function AdminPurchases() {
   const fetchInitialData = async () => {
     setLoading(true);
     try {
-      // 1. Fetch products (including barcode, custo_medio, price, plu_codigo)
-      const { data: prods } = await supabase
-        .from('products')
-        .select('id, name, unit, barcode, custo_medio, price, plu_codigo')
-        .or('is_deleted.is.null,is_deleted.eq.false')
-        .order('name');
-      setProducts(prods || []);
+      // 1. Produtos: no Desktop prioriza localDb (baixa apenas se vazio); na Web consulta Supabase
+      if (isDesktop) {
+        let localProds = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
+        if (localProds.length === 0) {
+          const res = await syncEngine.downloadInitialCatalog(false);
+          if (res.success) {
+            localProds = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
+          }
+        }
+        setProducts(localProds);
+      } else {
+        const { data: prods } = await supabase
+          .from('products')
+          .select('id, name, unit, barcode, custo_medio, price, plu_codigo')
+          .or('is_deleted.is.null,is_deleted.eq.false')
+          .order('name');
+        setProducts(prods || []);
+      }
 
       // 2. Fetch suppliers
       const { data: sups } = await supabase.from('fornecedores').select('id, cnpj_cpf, razao_social, nome_fantasia, inscricao_estadual, telefone, email, endereco').order('razao_social');
@@ -1075,39 +1102,17 @@ export default function AdminPurchases() {
           .eq('fornecedor_id', matchedSup.id);
 
         parsed.itens.forEach(item => {
-          // 1. Try DB mappings
-          const dbMatch = mappings?.find(m => m.codigo_fornecedor === item.cProd);
-          if (dbMatch) {
-            initialMap[item.cProd] = dbMatch.produto_id;
-            return;
-          }
-          // 2. Try EAN barcode matching
-          if (item.cEAN && item.cEAN !== 'SEM GTIN' && item.cEAN !== '0') {
-            const eanMatch = products.find(p => p.barcode === item.cEAN);
-            if (eanMatch) {
-              initialMap[item.cProd] = eanMatch.id;
-              return;
-            }
-          }
-          // 3. Try exact name matching
-          const nameMatch = products.find(p => p.name.trim().toLowerCase() === item.xProd.trim().toLowerCase());
-          if (nameMatch) {
-            initialMap[item.cProd] = nameMatch.id;
+          const match = findBestMatchingProduct(item, products as any, mappings || [], 0.80);
+          if (match) {
+            initialMap[item.cProd] = match.product.id;
           }
         });
       } else {
-        // Match by EAN or exact name since supplier doesn't exist yet
+        // Match by EAN, normalized name or fuzzy similarity >= 0.80
         parsed.itens.forEach(item => {
-          if (item.cEAN && item.cEAN !== 'SEM GTIN' && item.cEAN !== '0') {
-            const eanMatch = products.find(p => p.barcode === item.cEAN);
-            if (eanMatch) {
-              initialMap[item.cProd] = eanMatch.id;
-              return;
-            }
-          }
-          const nameMatch = products.find(p => p.name.trim().toLowerCase() === item.xProd.trim().toLowerCase());
-          if (nameMatch) {
-            initialMap[item.cProd] = nameMatch.id;
+          const match = findBestMatchingProduct(item, products as any, undefined, 0.80);
+          if (match) {
+            initialMap[item.cProd] = match.product.id;
           }
         });
       }

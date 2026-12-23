@@ -28,7 +28,10 @@ import {
   CheckCircle2,
   Star,
   Maximize2,
-  Minimize2
+  Minimize2,
+  GitMerge,
+  Sparkles,
+  AlertTriangle
 } from 'lucide-react';
 import { getOptimizedImageUrl } from '../utils/image';
 import { supabase } from '../lib/supabase';
@@ -36,6 +39,13 @@ import { useSettings } from '../hooks/useSettings';
 import { motion, AnimatePresence } from 'motion/react';
 import { localDb } from '../services/local/localDb';
 import { syncEngine } from '../services/local/syncEngine';
+import { isDesktop } from '../utils/isDesktop';
+import {
+  findDuplicateProductGroups,
+  sanitizeProductPayload,
+  isValidBarcode,
+  DuplicateGroup
+} from '../utils/productMatcher';
 
 type Product = {
   id: string;
@@ -106,7 +116,11 @@ export default function AdminProducts() {
   const [selectedProduct, setSelectedProduct] = useState<Partial<Product> | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [activeTab, setActiveTab] = useState<'products' | 'waitlist' | 'low_stock'>('products');
+  const [activeTab, setActiveTab] = useState<'products' | 'waitlist' | 'low_stock' | 'duplicates'>('products');
+  const [selectedPrimaryMap, setSelectedPrimaryMap] = useState<Record<string, string>>({});
+  const [mergingGroupId, setMergingGroupId] = useState<string | null>(null);
+  const [isMergingAllExact, setIsMergingAllExact] = useState(false);
+  const [dupSearch, setDupSearch] = useState('');
   const [waitlist, setWaitlist] = useState<any[]>([]);
   const [waitlistLoading, setWaitlistLoading] = useState(false);
   const [deletingProductId, setDeletingProductId] = useState<string | null>(null);
@@ -168,11 +182,17 @@ export default function AdminProducts() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
 
-  // 1. Initial data fetch (runs once on mount)
+  // 1. Initial data fetch & listener for local/remote product updates
   useEffect(() => {
     fetchProducts();
     fetchLocations();
     fetchTaras();
+
+    const onProductsUpdated = () => {
+      fetchProducts();
+    };
+    window.addEventListener('fishhouse:products-updated', onProductsUpdated);
+    return () => window.removeEventListener('fishhouse:products-updated', onProductsUpdated);
   }, []);
 
   // 2. Barcode scanner listener (isolated with refs, never causes re-fetch loops)
@@ -217,16 +237,24 @@ export default function AdminProducts() {
 
   const fetchProducts = async () => {
     setLoading(true);
-    // 1. Carrega primeiro do banco local para renderização instantânea (0ms lag)
-    const local = localDb.getProducts();
-    if (local && local.length > 0) {
-      const activeProducts = local.filter((p: any) => p.is_deleted !== true);
-      setAllProducts(activeProducts);
-      setLoading(false);
-    }
-
-    // 2. Busca sempre os dados mais recentes da nuvem (Supabase) tanto no app instalado quanto no navegador
     try {
+      if (isDesktop) {
+        // Desktop Local-First: banco local é a fonte principal.
+        // Só baixa do Supabase na primeira instalação (quando o banco local está vazio).
+        const local = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
+        if (local.length > 0) {
+          setAllProducts(local);
+          return;
+        }
+        const res = await syncEngine.downloadInitialCatalog(false);
+        if (res.success) {
+          const fresh = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
+          setAllProducts(fresh);
+        }
+        return;
+      }
+
+      // Versão Web: consulta sempre o Supabase (sem gravar no localDb para evitar loop de eventos)
       const { data: freshProds, error } = await supabase
         .from('products')
         .select('*')
@@ -235,10 +263,9 @@ export default function AdminProducts() {
       if (!error && freshProds) {
         const activeOnly = freshProds.filter((p: any) => p.is_deleted !== true);
         setAllProducts(activeOnly);
-        localDb.setProducts(activeOnly);
       }
     } catch (e) {
-      console.warn('[AdminProducts] Falha ao sincronizar com nuvem, mantendo cache:', e);
+      console.warn('[AdminProducts] Falha ao carregar produtos:', e);
     } finally {
       setLoading(false);
     }
@@ -318,10 +345,6 @@ export default function AdminProducts() {
     }, 500);
     return () => clearTimeout(timer);
   }, [searchTerm]);
-
-  useEffect(() => {
-    fetchProducts();
-  }, []);
 
   useEffect(() => {
     if (activeTab === 'waitlist') fetchWaitlist();
@@ -459,20 +482,41 @@ export default function AdminProducts() {
   };
 
   const handleDuplicate = async (product: Product) => {
-    const { id, ...duplicatedData } = product;
-    duplicatedData.name = `${duplicatedData.name} (Cópia)`;
-    
+    const newId = crypto.randomUUID();
+    const duplicatedSanitized = sanitizeProductPayload(
+      { ...product, name: `${product.name} (Cópia)`, barcode: null },
+      { includeId: false }
+    );
+    const fullCopy = { ...duplicatedSanitized, id: newId } as Product;
+
     setLoading(true);
-    const { error } = await supabase
-      .from('products')
-      .insert([duplicatedData]);
-    
-    if (error) {
-      alert('Erro ao duplicar: ' + error.message);
-    } else {
-      fetchProducts();
+    try {
+      if (isDesktop) {
+        localDb.saveProduct(fullCopy, false);
+        setAllProducts(prev =>
+          [...prev, fullCopy].sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+        );
+        const { error } = await supabase.from('products').upsert(fullCopy, { onConflict: 'id' });
+        if (error) {
+          localDb.enqueueSync({ type: 'product_update', payload: { ...fullCopy, action: 'insert' } });
+        }
+      } else {
+        const { data, error } = await supabase
+          .from('products')
+          .insert([fullCopy])
+          .select()
+          .single();
+        if (error) {
+          alert('Erro ao duplicar: ' + error.message);
+        } else if (data) {
+          setAllProducts(prev =>
+            [...prev, data as Product].sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+          );
+        }
+      }
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const handleQuickReplenish = async (id: string, currentStock: number) => {
@@ -554,36 +598,177 @@ export default function AdminProducts() {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProduct) return;
-    
+
+    const cleanName = (selectedProduct.name || '').trim();
+    if (!cleanName) {
+      alert('Informe o nome do produto.');
+      return;
+    }
+    if (!selectedProduct.category || !selectedProduct.category.trim()) {
+      alert('Selecione uma categoria para o produto.');
+      return;
+    }
+    if (
+      selectedProduct.price === undefined ||
+      selectedProduct.price === null ||
+      isNaN(Number(selectedProduct.price)) ||
+      Number(selectedProduct.price) < 0
+    ) {
+      alert('Informe um preço de venda válido.');
+      return;
+    }
+
     setIsSubmitting(true);
     const isEditing = !!selectedProduct.id;
+    let savedProductId = isEditing ? selectedProduct.id! : crypto.randomUUID();
+    const sanitized = sanitizeProductPayload(
+      { ...selectedProduct, name: cleanName },
+      { includeId: false }
+    );
 
-    const productToSave = { ...selectedProduct };
-    const idToSave = productToSave.id;
-    delete (productToSave as any).id;
+    const buildMinimalPayload = () => ({
+      id: savedProductId,
+      name: sanitized.name,
+      category: sanitized.category,
+      unit: sanitized.unit,
+      price: sanitized.price,
+      stock: sanitized.stock,
+      barcode: sanitized.barcode ?? null,
+      custo_medio: sanitized.custo_medio ?? 0,
+      is_available: sanitized.is_available !== false,
+      is_deleted: false
+    });
 
-    let savedProductId = idToSave;
+    const isNetErr = (err: any) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+      const m = String(err?.message || err || '').toLowerCase();
+      return m.includes('fetch') || m.includes('network') || m.includes('timeout') || m.includes('connection');
+    };
 
     try {
-      if (isEditing) {
-        const { error } = await supabase
-          .from('products')
-          .update(productToSave)
-          .eq('id', idToSave);
-        if (error) throw error;
-      } else {
-        const { data, error } = await supabase
-          .from('products')
-          .insert([productToSave])
-          .select();
-        if (error) throw error;
-        if (data && data[0]) {
-          savedProductId = data[0].id;
-        }
-      }
+      const fullProductRecord = { ...sanitized, id: savedProductId } as Product;
 
-      // Sincroniza estoque na tabela saldos_estoque (local loja)
-      if (savedProductId && productToSave.stock !== undefined && productToSave.stock !== null) {
+      if (isDesktop) {
+        // 1. Desktop Local-First: grava imediatamente no banco local (não some nunca!)
+        localDb.saveProduct(fullProductRecord, false);
+        setAllProducts(prev => {
+          const exists = prev.some(p => p.id === savedProductId);
+          const next = exists
+            ? prev.map(p => (p.id === savedProductId ? { ...p, ...fullProductRecord } : p))
+            : [...prev, fullProductRecord];
+          return next.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        });
+
+        // 2. Faz backup para o Supabase (upsert por ID)
+        try {
+          let { error } = await supabase
+            .from('products')
+            .upsert({ ...sanitized, id: savedProductId }, { onConflict: 'id' });
+
+          if (error && !isNetErr(error)) {
+            const msg = String(error.message || '').toLowerCase();
+            if (msg.includes('column') || msg.includes('schema cache')) {
+              const retry = await supabase
+                .from('products')
+                .upsert(buildMinimalPayload(), { onConflict: 'id' });
+              error = retry.error;
+            }
+          }
+
+          if (error) {
+            if (isNetErr(error)) {
+              localDb.enqueueSync({
+                type: 'product_update',
+                payload: { ...sanitized, id: savedProductId, action: isEditing ? 'update' : 'insert' }
+              });
+              alert(
+                `✅ Produto "${cleanName}" salvo localmente no PDV!\n\nComo a conexão com a nuvem falhou, o backup para o Supabase foi colocado na fila automática.`
+              );
+            } else {
+              console.error('[AdminProducts] Erro no backup Supabase:', error);
+              alert(
+                `⚠️ Produto "${cleanName}" salvo localmente no PDV, mas o backup na nuvem retornou erro:\n${error.message}`
+              );
+            }
+          } else {
+            // Sincroniza saldos_estoque (local loja)
+            try {
+              const { data: loja } = await supabase
+                .from('locais_estoque')
+                .select('id')
+                .eq('tipo', 'loja')
+                .eq('ativo', true)
+                .limit(1)
+                .maybeSingle();
+
+              if (loja) {
+                await supabase.from('saldos_estoque').upsert(
+                  {
+                    produto_id: savedProductId,
+                    local_estoque_id: loja.id,
+                    saldo_atual: Number(sanitized.stock) || 0,
+                    saldo_reservado: 0
+                  },
+                  { onConflict: 'produto_id,local_estoque_id' }
+                );
+              }
+            } catch (sSyncErr) {
+              console.warn('Aviso ao sincronizar saldo por local:', sSyncErr);
+            }
+          }
+        } catch (cloudErr: any) {
+          if (isNetErr(cloudErr)) {
+            localDb.enqueueSync({
+              type: 'product_update',
+              payload: { ...sanitized, id: savedProductId, action: isEditing ? 'update' : 'insert' }
+            });
+            alert(
+              `✅ Produto "${cleanName}" salvo localmente no PDV!\n\nSem internet no momento — backup enfileirado para o Supabase.`
+            );
+          } else {
+            alert(
+              `⚠️ Produto "${cleanName}" salvo localmente no PDV, mas houve erro ao enviar backup:\n${cloudErr?.message || cloudErr}`
+            );
+          }
+        }
+      } else {
+        // Versão Web: grava diretamente no Supabase
+        let savedData: any = null;
+        if (isEditing) {
+          const { data, error } = await supabase
+            .from('products')
+            .update(sanitized)
+            .eq('id', savedProductId)
+            .select()
+            .single();
+          if (error) throw error;
+          savedData = data || fullProductRecord;
+        } else {
+          let { data, error } = await supabase
+            .from('products')
+            .insert([{ ...sanitized, id: savedProductId }])
+            .select()
+            .single();
+
+          if (error) {
+            const msg = String(error.message || '').toLowerCase();
+            if (msg.includes('column') || msg.includes('schema cache')) {
+              const retry = await supabase
+                .from('products')
+                .insert([buildMinimalPayload()])
+                .select()
+                .single();
+              error = retry.error;
+              data = retry.data;
+            }
+          }
+
+          if (error) throw error;
+          savedData = data || fullProductRecord;
+          if (savedData?.id) savedProductId = savedData.id;
+        }
+
+        // Sincroniza saldos_estoque (local loja)
         try {
           const { data: loja } = await supabase
             .from('locais_estoque')
@@ -594,53 +779,54 @@ export default function AdminProducts() {
             .maybeSingle();
 
           if (loja) {
-            await supabase
-              .from('saldos_estoque')
-              .upsert({
+            await supabase.from('saldos_estoque').upsert(
+              {
                 produto_id: savedProductId,
                 local_estoque_id: loja.id,
-                saldo_atual: productToSave.stock,
+                saldo_atual: Number(sanitized.stock) || 0,
                 saldo_reservado: 0
-              }, { onConflict: 'produto_id,local_estoque_id' });
+              },
+              { onConflict: 'produto_id,local_estoque_id' }
+            );
           }
         } catch (sSyncErr) {
-          console.error('Erro ao sincronizar saldo por local no salvamento:', sSyncErr);
+          console.warn('Aviso ao sincronizar saldo por local:', sSyncErr);
+        }
+
+        setAllProducts(prev => {
+          const exists = prev.some(p => p.id === savedProductId);
+          const next = exists
+            ? prev.map(p => (p.id === savedProductId ? { ...p, ...savedData } : p))
+            : [...prev, savedData];
+          return next.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        });
+      }
+
+      // Itens de combo
+      if (savedProductId) {
+        try {
+          await supabase.from('product_combo_items').delete().eq('parent_product_id', savedProductId);
+          if (selectedProduct.is_combo && comboItems.length > 0) {
+            const itemsToInsert = comboItems.map(item => ({
+              parent_product_id: savedProductId,
+              child_product_id: item.child_product_id,
+              quantity: item.quantity
+            }));
+            await supabase.from('product_combo_items').insert(itemsToInsert);
+          }
+        } catch (comboErr) {
+          console.warn('Aviso ao salvar itens do combo:', comboErr);
         }
       }
 
-      // Atualiza cache local instantaneamente (SEM enfileirar na fila de sync pois já salvou no Supabase!)
-      localDb.saveProduct({ ...productToSave, id: savedProductId }, false);
-
-    } catch (saveErr: any) {
-      console.warn('[AdminProducts] Falha de conexão na nuvem, salvando no banco local:', saveErr);
-      if (!savedProductId) {
-        savedProductId = crypto.randomUUID();
-      }
-      // Adiciona na fila de sincronização apenas em caso de falha offline
-      localDb.addToSyncQueue({
-        table: 'products',
-        action: isEditing ? 'update' : 'insert',
-        data: { ...productToSave, id: savedProductId }
-      });
-      localDb.saveProduct({ ...productToSave, id: savedProductId }, true);
+      setIsModalOpen(false);
+      setComboItems([]);
+    } catch (err: any) {
+      console.error('[AdminProducts] Erro ao salvar produto:', err);
+      alert(`Erro ao salvar produto "${cleanName}":\n${err?.message || 'Verifique os dados informados e tente novamente.'}`);
+    } finally {
+      setIsSubmitting(false);
     }
-
-    if (savedProductId) {
-      await supabase.from('product_combo_items').delete().eq('parent_product_id', savedProductId);
-      if (selectedProduct.is_combo && comboItems.length > 0) {
-        const itemsToInsert = comboItems.map(item => ({
-          parent_product_id: savedProductId,
-          child_product_id: item.child_product_id,
-          quantity: item.quantity
-        }));
-        await supabase.from('product_combo_items').insert(itemsToInsert);
-      }
-    }
-
-    setIsModalOpen(false);
-    setComboItems([]);
-    fetchProducts();
-    setIsSubmitting(false);
   };
 
   const toggleAvailability = async (id: string, current: boolean) => {
@@ -678,39 +864,290 @@ export default function AdminProducts() {
     if (!deletingProductId) return;
     const targetId = deletingProductId;
     try {
-      // 1. Tenta exclusão lógica definindo is_deleted = true e is_available = false
-      let { error } = await supabase
-        .from('products')
-        .update({ 
-          is_deleted: true, 
-          is_available: false 
-        })
-        .eq('id', targetId);
-      
-      // 2. Se a coluna is_deleted não existir ou falhar, tenta exclusão física (Hard Delete)
-      if (error) {
-        try {
-          await supabase.from('saldos_estoque').delete().eq('produto_id', targetId);
-          await supabase.from('product_combo_items').delete().eq('child_product_id', targetId);
-          await supabase.from('product_combo_items').delete().eq('parent_product_id', targetId);
-          await supabase.from('product_waitlist').delete().eq('product_id', targetId);
-        } catch (_) {}
+      // Remove imediatamente da tela e do banco local (no Desktop)
+      setAllProducts(prev => prev.filter(p => p.id !== targetId));
+      if (isDesktop) {
+        localDb.removeProduct(targetId);
+      }
+      setDeletingProductId(null);
 
-        const hardDeleteRes = await supabase
+      try {
+        // 1. Tenta exclusão lógica definindo is_deleted = true e is_available = false
+        let { error } = await supabase
           .from('products')
-          .delete()
+          .update({
+            is_deleted: true,
+            is_available: false
+          })
           .eq('id', targetId);
-        
-        error = hardDeleteRes.error;
+
+        // 2. Se a coluna is_deleted não existir ou falhar (e não for erro de rede), tenta exclusão física
+        if (error) {
+          const msg = String(error.message || '').toLowerCase();
+          if (navigator.onLine === false || msg.includes('fetch') || msg.includes('network')) {
+            if (isDesktop) {
+              localDb.enqueueSync({
+                type: 'product_delete',
+                payload: { id: targetId }
+              });
+            }
+          } else {
+            try {
+              await supabase.from('saldos_estoque').delete().eq('produto_id', targetId);
+              await supabase.from('product_combo_items').delete().eq('child_product_id', targetId);
+              await supabase.from('product_combo_items').delete().eq('parent_product_id', targetId);
+              await supabase.from('product_waitlist').delete().eq('product_id', targetId);
+            } catch (_) {}
+
+            const hardDeleteRes = await supabase
+              .from('products')
+              .delete()
+              .eq('id', targetId);
+            if (hardDeleteRes.error) {
+              console.warn('Aviso ao excluir definitivamente na nuvem:', hardDeleteRes.error);
+            }
+          }
+        }
+      } catch (cloudErr: any) {
+        if (isDesktop) {
+          localDb.enqueueSync({
+            type: 'product_delete',
+            payload: { id: targetId }
+          });
+        }
       }
 
-      // 3. Remove imediatamente da lista local para sumir da tela instantaneamente
-      setAllProducts(prev => prev.filter(p => p.id !== targetId));
-      setDeletingProductId(null);
       alert('Produto removido com sucesso! ✨');
-      fetchProducts();
     } catch (err: any) {
       alert(`Erro ao excluir produto: ${err.message}`);
+    }
+  };
+
+  // --- DEDUPLICAÇÃO E UNIFICAÇÃO DE PRODUTOS ---
+  const duplicateGroups = React.useMemo(
+    () => findDuplicateProductGroups(allProducts, 0.85),
+    [allProducts]
+  );
+
+  const mergeProductGroup = async (group: DuplicateGroup<Product>, chosenPrimaryId?: string) => {
+    const primaryId = chosenPrimaryId || selectedPrimaryMap[group.id] || group.suggestedPrimaryId;
+    const primary = group.items.find(i => i.id === primaryId) || group.items[0];
+    const duplicates = group.items.filter(i => i.id !== primary.id);
+    if (duplicates.length === 0) return { success: true, mergedCount: 0 };
+
+    const duplicateIds = duplicates.map(d => d.id);
+
+    // 1. Soma estoques e mescla metadados ausentes no principal
+    const totalStock = Number(
+      group.items.reduce((acc, item) => acc + Math.max(0, Number(item.stock || 0)), 0).toFixed(3)
+    );
+
+    const pickFirst = <K extends keyof Product>(field: K, validator?: (v: any) => boolean) => {
+      const pVal = primary[field];
+      if (pVal !== undefined && pVal !== null && String(pVal).trim() !== '' && (!validator || validator(pVal))) {
+        return pVal;
+      }
+      for (const dup of duplicates) {
+        const dVal = dup[field];
+        if (dVal !== undefined && dVal !== null && String(dVal).trim() !== '' && (!validator || validator(dVal))) {
+          return dVal;
+        }
+      }
+      return primary[field];
+    };
+
+    const bestPrice =
+      Number(primary.price || 0) > 0
+        ? Number(primary.price)
+        : Math.max(0, ...duplicates.map(d => Number(d.price || 0)));
+
+    const bestWholesale =
+      Number(primary.price_wholesale || 0) > 0
+        ? Number(primary.price_wholesale)
+        : duplicates.find(d => Number(d.price_wholesale || 0) > 0)?.price_wholesale ?? null;
+
+    const bestCusto =
+      Number(primary.custo_medio || 0) > 0
+        ? Number(primary.custo_medio)
+        : duplicates.find(d => Number(d.custo_medio || 0) > 0)?.custo_medio ?? 0;
+
+    const mergedRaw: Partial<Product> = {
+      ...primary,
+      stock: totalStock,
+      price: bestPrice,
+      price_wholesale: bestWholesale,
+      custo_medio: bestCusto,
+      image_url: pickFirst('image_url') as string,
+      barcode: pickFirst('barcode', isValidBarcode) as string | undefined,
+      plu_codigo: pickFirst('plu_codigo') as string | undefined,
+      codigo_interno: pickFirst('codigo_interno') as string | undefined,
+      description: pickFirst('description') as string,
+      package_info: pickFirst('package_info') as string | undefined,
+      ncm: pickFirst('ncm') as string | undefined,
+      cfop: pickFirst('cfop') as string | undefined,
+      tara_id: pickFirst('tara_id') as string | undefined,
+      local_saida_padrao_id: pickFirst('local_saida_padrao_id') as string | undefined,
+      is_available: true,
+      is_deleted: false
+    };
+
+    const sanitizedPrimary = sanitizeProductPayload(mergedRaw, { includeId: true });
+
+    // 2. Reaponta chaves estrangeiras no Supabase de forma segura (sem apagar histórico!)
+    const repointPairs: Array<{ table: string; col: string }> = [
+      { table: 'venda_itens', col: 'produto_id' },
+      { table: 'compra_itens', col: 'produto_id' },
+      { table: 'movimentacoes_estoque', col: 'produto_id' },
+      { table: 'fornecedor_produto_mapeamento', col: 'produto_id' },
+      { table: 'product_combo_items', col: 'child_product_id' },
+      { table: 'product_combo_items', col: 'parent_product_id' },
+      { table: 'product_waitlist', col: 'product_id' }
+    ];
+
+    for (const dupId of duplicateIds) {
+      for (const { table, col } of repointPairs) {
+        try {
+          await supabase.from(table).update({ [col]: primary.id }).eq(col, dupId);
+        } catch (fkErr) {
+          console.warn(`[Merge] Aviso ao reapontar ${table}.${col} de ${dupId}:`, fkErr);
+        }
+      }
+      try {
+        await supabase.from('saldos_estoque').delete().eq('produto_id', dupId);
+      } catch {}
+    }
+
+    // 3. Atualiza o produto principal no Supabase (e localDb no Desktop)
+    try {
+      const { error: upErr } = await supabase
+        .from('products')
+        .upsert(sanitizedPrimary, { onConflict: 'id' });
+      if (upErr) {
+        console.warn('[Merge] Falha ao atualizar principal no Supabase:', upErr);
+        if (isDesktop) {
+          localDb.enqueueSync({
+            type: 'product_update',
+            payload: { ...sanitizedPrimary, action: 'update' }
+          });
+        }
+      }
+
+      const { data: loja } = await supabase
+        .from('locais_estoque')
+        .select('id')
+        .eq('tipo', 'loja')
+        .eq('ativo', true)
+        .limit(1)
+        .maybeSingle();
+
+      if (loja) {
+        await supabase.from('saldos_estoque').upsert(
+          {
+            produto_id: primary.id,
+            local_estoque_id: loja.id,
+            saldo_atual: totalStock,
+            saldo_reservado: 0
+          },
+          { onConflict: 'produto_id,local_estoque_id' }
+        );
+      }
+    } catch (e) {
+      if (isDesktop) {
+        localDb.enqueueSync({
+          type: 'product_update',
+          payload: { ...sanitizedPrimary, action: 'update' }
+        });
+      }
+    }
+
+    // 4. Arquiva (soft-delete) os duplicados no Supabase e remove do localDb
+    for (const dupId of duplicateIds) {
+      try {
+        const { error: delErr } = await supabase
+          .from('products')
+          .update({ is_deleted: true, is_available: false })
+          .eq('id', dupId);
+        if (delErr && isDesktop) {
+          localDb.enqueueSync({ type: 'product_delete', payload: { id: dupId } });
+        }
+      } catch {
+        if (isDesktop) {
+          localDb.enqueueSync({ type: 'product_delete', payload: { id: dupId } });
+        }
+      }
+      if (isDesktop) {
+        localDb.removeProduct(dupId);
+      }
+    }
+
+    // 5. Atualiza o principal no localDb e no estado React
+    if (isDesktop) {
+      localDb.saveProduct(sanitizedPrimary, false);
+    }
+
+    setAllProducts(prev =>
+      prev
+        .filter(p => !duplicateIds.includes(p.id))
+        .map(p => (p.id === primary.id ? { ...p, ...(sanitizedPrimary as Product) } : p))
+        .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+    );
+
+    return { success: true, mergedCount: duplicateIds.length };
+  };
+
+  const handleMergeSingleGroup = async (group: DuplicateGroup<Product>) => {
+    const primaryId = selectedPrimaryMap[group.id] || group.suggestedPrimaryId;
+    const primary = group.items.find(i => i.id === primaryId) || group.items[0];
+    const totalStock = Number(
+      group.items.reduce((acc, i) => acc + Math.max(0, Number(i.stock || 0)), 0).toFixed(3)
+    );
+    const ok = window.confirm(
+      `Unificar ${group.items.length} produtos em "${primary.name}"?\n\n` +
+        `• Estoque somado: ${totalStock} ${primary.unit}\n` +
+        `• Histórico de vendas/compras será preservado no produto principal\n` +
+        `• Os outros ${group.items.length - 1} registro(s) serão arquivados (não aparecem mais no PDV/Catálogo)`
+    );
+    if (!ok) return;
+
+    setMergingGroupId(group.id);
+    try {
+      const res = await mergeProductGroup(group, primary.id);
+      if (res.success) {
+        alert(`✅ ${res.mergedCount + 1} registros unificados em "${primary.name}" com sucesso!`);
+      }
+    } catch (err: any) {
+      alert('Erro ao unificar grupo: ' + (err?.message || err));
+    } finally {
+      setMergingGroupId(null);
+    }
+  };
+
+  const handleMergeAllExact = async () => {
+    const exactGroups = duplicateGroups.filter(
+      g => g.reason === 'barcode' || g.reason === 'exact_name'
+    );
+    if (exactGroups.length === 0) {
+      alert('Nenhum grupo exato (mesmo EAN ou nome normalizado idêntico) encontrado.');
+      return;
+    }
+    const ok = window.confirm(
+      `Unificar automaticamente ${exactGroups.length} grupo(s) exatos (mesmo código de barras ou nome idêntico)?\n\n` +
+        `O produto mais completo de cada grupo será mantido como principal, os estoques serão somados e todo o histórico será reapontado com segurança.`
+    );
+    if (!ok) return;
+
+    setIsMergingAllExact(true);
+    try {
+      let totalMerged = 0;
+      for (const g of exactGroups) {
+        const res = await mergeProductGroup(g, selectedPrimaryMap[g.id] || g.suggestedPrimaryId);
+        totalMerged += res.mergedCount;
+      }
+      alert(`✅ Unificação concluída! ${exactGroups.length} grupo(s) resolvido(s) e ${totalMerged} registro(s) duplicado(s) arquivado(s).`);
+    } catch (err: any) {
+      alert('Erro durante unificação em lote: ' + (err?.message || err));
+    } finally {
+      setIsMergingAllExact(false);
     }
   };
 
@@ -763,8 +1200,8 @@ export default function AdminProducts() {
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-2 p-1 bg-ink-900 border border-white/10 rounded-2xl w-fit">
-        <button onClick={() => setActiveTab('products')} className={`px-6 py-2 rounded-xl text-sm font-bold ${activeTab === 'products' ? 'bg-gold-500 text-ink-950' : 'text-gray-500'}`}>Produtos</button>
+      <div className="flex flex-wrap gap-2 p-1 bg-ink-900 border border-white/10 rounded-2xl w-fit">
+        <button onClick={() => setActiveTab('products')} className={`px-6 py-2 rounded-xl text-sm font-bold ${activeTab === 'products' ? 'bg-gold-500 text-ink-950' : 'text-gray-500 hover:text-white'}`}>Produtos</button>
         <button 
           onClick={() => setActiveTab('low_stock')} 
           className={`px-6 py-2 rounded-xl text-sm font-bold relative transition-all ${activeTab === 'low_stock' ? 'bg-gold-500 text-ink-950 shadow-lg shadow-gold-500/20' : 'text-gray-500 hover:text-white'}`}
@@ -776,7 +1213,19 @@ export default function AdminProducts() {
             </span>
           )}
         </button>
-        <button onClick={() => setActiveTab('waitlist')} className={`px-6 py-2 rounded-xl text-sm font-bold ${activeTab === 'waitlist' ? 'bg-gold-500 text-ink-950' : 'text-gray-500'}`}>Espera</button>
+        <button
+          onClick={() => setActiveTab('duplicates')}
+          className={`px-6 py-2 rounded-xl text-sm font-bold relative transition-all flex items-center gap-1.5 ${activeTab === 'duplicates' ? 'bg-amber-500 text-ink-950 shadow-lg shadow-amber-500/20' : 'text-gray-500 hover:text-white'}`}
+        >
+          <GitMerge className="w-4 h-4" />
+          Duplicados
+          {duplicateGroups.length > 0 && activeTab !== 'duplicates' && (
+            <span className="absolute -top-1 -right-1 bg-amber-500 text-ink-950 text-[10px] min-w-4 h-4 px-1 rounded-full flex items-center justify-center border border-ink-950 font-black">
+              {duplicateGroups.length}
+            </span>
+          )}
+        </button>
+        <button onClick={() => setActiveTab('waitlist')} className={`px-6 py-2 rounded-xl text-sm font-bold ${activeTab === 'waitlist' ? 'bg-gold-500 text-ink-950' : 'text-gray-500 hover:text-white'}`}>Espera</button>
       </div>
 
       {activeTab === 'products' && (
@@ -1279,6 +1728,217 @@ export default function AdminProducts() {
         );
       })()}
 
+      {activeTab === 'duplicates' && (() => {
+        const normalize = (str: string) =>
+          str ? str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase() : '';
+        const cleanSearch = normalize(dupSearch);
+        const filteredGroups = duplicateGroups.filter(g => {
+          if (!cleanSearch) return true;
+          return g.items.some(
+            it =>
+              normalize(it.name).includes(cleanSearch) ||
+              (it.barcode && it.barcode.includes(cleanSearch))
+          );
+        });
+        const exactCount = duplicateGroups.filter(
+          g => g.reason === 'barcode' || g.reason === 'exact_name'
+        ).length;
+
+        return (
+          <div className="space-y-6">
+            <div className="bg-ink-900 border border-amber-500/20 rounded-3xl p-6 shadow-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="flex items-start gap-4">
+                <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+                  <GitMerge className="w-6 h-6" />
+                </div>
+                <div>
+                  <h2 className="text-xl font-display font-bold text-white flex items-center gap-2 flex-wrap">
+                    Produtos Duplicados & Unificação
+                    <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                      {duplicateGroups.length} {duplicateGroups.length === 1 ? 'grupo' : 'grupos'}
+                    </span>
+                  </h2>
+                  <p className="text-xs text-gray-400 mt-1">
+                    Identifica produtos repetidos (mesmo código de barras, nome idêntico normalizado ou similaridade ≥ 85%).
+                    Ao unificar, os estoques são somados, os dados faltantes são preservados e todo histórico de vendas/compras é reapontado com segurança.
+                  </p>
+                </div>
+              </div>
+
+              {exactCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleMergeAllExact}
+                  disabled={isMergingAllExact || !!mergingGroupId}
+                  className="bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-ink-950 px-5 py-3 rounded-xl font-black text-xs uppercase tracking-wider flex items-center gap-2 shadow-lg shadow-amber-500/20 transition-all shrink-0 cursor-pointer"
+                >
+                  {isMergingAllExact ? (
+                    <>
+                      <RefreshCcw className="w-4 h-4 animate-spin" /> Unificando...
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-4 h-4" /> Unificar Todos os Exatos ({exactCount})
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {duplicateGroups.length > 0 && (
+              <div className="relative max-w-md">
+                <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500 w-4 h-4" />
+                <input
+                  type="text"
+                  placeholder="Filtrar grupos duplicados por nome ou EAN..."
+                  value={dupSearch}
+                  onChange={e => setDupSearch(e.target.value)}
+                  className="w-full bg-ink-900 border border-white/10 rounded-2xl pl-11 pr-4 py-3 text-sm text-white placeholder:text-gray-500 focus:border-amber-500 outline-none"
+                />
+              </div>
+            )}
+
+            {filteredGroups.length === 0 ? (
+              <div className="bg-ink-900 border border-white/10 rounded-3xl p-12 text-center space-y-3">
+                <CheckCircle2 className="w-12 h-12 text-emerald-400 mx-auto" />
+                <p className="text-lg font-bold text-white">
+                  {duplicateGroups.length === 0
+                    ? 'Nenhum produto duplicado detectado!'
+                    : 'Nenhum grupo corresponde à busca.'}
+                </p>
+                <p className="text-xs text-gray-500">
+                  As próximas importações de XML também usam correspondência inteligente para evitar novos duplicados.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {filteredGroups.map(group => {
+                  const chosenId = selectedPrimaryMap[group.id] || group.suggestedPrimaryId;
+                  const totalStock = Number(
+                    group.items.reduce((acc, it) => acc + Math.max(0, Number(it.stock || 0)), 0).toFixed(3)
+                  );
+                  const chosenItem = group.items.find(i => i.id === chosenId) || group.items[0];
+                  const isBusy = mergingGroupId === group.id || isMergingAllExact;
+
+                  return (
+                    <div
+                      key={group.id}
+                      className="bg-ink-900 border border-white/10 rounded-3xl p-5 shadow-xl space-y-4"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/5 pb-3">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {group.reason === 'barcode' ? (
+                            <span className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase bg-red-500/15 text-red-400 border border-red-500/30">
+                              Mesmo EAN / Código de Barras
+                            </span>
+                          ) : group.reason === 'exact_name' ? (
+                            <span className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                              Nome Idêntico (Normalizado)
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                              Nome Similar ({Math.round(group.confidence * 100)}%)
+                            </span>
+                          )}
+                          <span className="text-xs text-gray-400">
+                            {group.items.length} registros • Estoque somado:{' '}
+                            <strong className="text-emerald-400">
+                              {totalStock} {chosenItem.unit}
+                            </strong>
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleMergeSingleGroup(group)}
+                          disabled={isBusy}
+                          className="bg-gold-500 hover:bg-gold-400 disabled:opacity-40 text-ink-950 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-wider flex items-center gap-2 transition-all cursor-pointer shrink-0"
+                        >
+                          {mergingGroupId === group.id ? (
+                            <RefreshCcw className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <GitMerge className="w-3.5 h-3.5" />
+                          )}
+                          Unificar Este Grupo
+                        </button>
+                      </div>
+
+                      <div className="space-y-2">
+                        {group.items.map(item => {
+                          const isSelected = chosenId === item.id;
+                          return (
+                            <label
+                              key={item.id}
+                              className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl border cursor-pointer transition-all ${
+                                isSelected
+                                  ? 'bg-gold-500/10 border-gold-500/50'
+                                  : 'bg-ink-950/60 border-white/5 hover:border-white/20'
+                              }`}
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <input
+                                  type="radio"
+                                  name={`primary_${group.id}`}
+                                  checked={isSelected}
+                                  onChange={() =>
+                                    setSelectedPrimaryMap(prev => ({ ...prev, [group.id]: item.id }))
+                                  }
+                                  className="accent-amber-500 w-4 h-4 shrink-0"
+                                />
+                                <img
+                                  src={getOptimizedImageUrl(item.image_url)}
+                                  alt=""
+                                  className="w-10 h-10 rounded-xl object-contain bg-white/5 shrink-0"
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <p className="text-sm font-bold text-white truncate">{item.name}</p>
+                                    {isSelected && (
+                                      <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-gold-500 text-ink-950">
+                                        MANTER COMO PRINCIPAL
+                                      </span>
+                                    )}
+                                    {item.id === group.suggestedPrimaryId && !isSelected && (
+                                      <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-white/10 text-gray-300">
+                                        Sugerido
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-gray-400 mt-0.5">
+                                    <span>{item.category}</span>
+                                    {item.barcode && <span className="font-mono">EAN: {item.barcode}</span>}
+                                    {item.plu_codigo && <span className="font-mono text-amber-400">PLU: {item.plu_codigo}</span>}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-4 pl-7 sm:pl-0 shrink-0 text-right">
+                                <div>
+                                  <p className="text-[9px] text-gray-500 uppercase font-bold">Varejo</p>
+                                  <p className="text-sm font-bold text-gold-500">
+                                    R$ {Number(item.price || 0).toFixed(2)}
+                                  </p>
+                                </div>
+                                <div>
+                                  <p className="text-[9px] text-gray-500 uppercase font-bold">Estoque</p>
+                                  <p className="text-sm font-bold text-emerald-400">
+                                    {Number(item.stock || 0)} {item.unit}
+                                  </p>
+                                </div>
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {activeTab === 'waitlist' && (
         <div className="bg-ink-900 border border-white/10 rounded-3xl shadow-2xl overflow-hidden">
           <div className="p-6 border-b border-white/5">
@@ -1445,6 +2105,7 @@ export default function AdminProducts() {
                             value={selectedProduct.category || ''} 
                             onChange={e => setSelectedProduct({...selectedProduct, category: e.target.value})} 
                             className="w-full bg-ink-950 border border-white/10 rounded-2xl p-4 pl-12 text-white font-bold focus:border-gold-500 outline-none appearance-none cursor-pointer"
+                            required
                           >
                             <option value="">Selecione...</option>
                             {settings?.categories.map(c => <option key={c} value={c}>{c}</option>)}
