@@ -407,32 +407,73 @@ export default function AdminProducts() {
       const fileName = `${safeName}-${Date.now()}.webp`;
       
       let publicUrl = '';
+      const blobBase64 = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(blob);
+      });
 
-      // 1. Tentar R2 Presigned Upload
+      // 1. Upload server-side direto ao Cloudflare R2 via /api/upload-r2 (sem erro de CORS!)
       try {
-        const { data: presignData, error: presignError } = await supabase.functions.invoke('r2-presign', {
-          body: {
-            filename: fileName,
-            contentType: blob.type || 'image/webp'
-          }
-        });
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.access_token) {
+          const uploadEndpoint = isDesktop
+            ? 'https://peixariafishhouse.com.br/api/upload-r2'
+            : '/api/upload-r2';
 
-        if (!presignError && presignData?.success && presignData.uploadUrl) {
-          const uploadResponse = await fetch(presignData.uploadUrl, {
-            method: 'PUT',
-            headers: { 'Content-Type': blob.type || 'image/webp' },
-            body: blob
+          const r2Resp = await fetch(uploadEndpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${session.access_token}`
+            },
+            body: JSON.stringify({
+              filename: fileName,
+              contentType: blob.type || 'image/webp',
+              base64: blobBase64
+            })
           });
 
-          if (uploadResponse.ok) {
-            publicUrl = presignData.publicUrl;
+          if (r2Resp.ok) {
+            const r2Json = await r2Resp.json();
+            if (r2Json?.success && r2Json.publicUrl) {
+              publicUrl = r2Json.publicUrl;
+            }
+          } else {
+            console.warn('[Upload R2] Falhou HTTP', r2Resp.status, await r2Resp.text().catch(() => ''));
           }
         }
-      } catch (r2Err) {
-        console.warn('R2 Presign indisponível, aplicando fallback de upload:', r2Err);
+      } catch (serverR2Err) {
+        console.warn('[Upload R2] Endpoint /api/upload-r2 indisponível, tentando fallback:', serverR2Err);
       }
 
-      // 2. Fallback: Upload para Supabase Storage se o R2 falhou
+      // 2. Fallback 1: Edge Function r2-presign (caso venha a ser publicada no Supabase)
+      if (!publicUrl) {
+        try {
+          const { data: presignData, error: presignError } = await supabase.functions.invoke('r2-presign', {
+            body: {
+              filename: fileName,
+              contentType: blob.type || 'image/webp'
+            }
+          });
+
+          if (!presignError && presignData?.success && presignData.uploadUrl) {
+            const uploadResponse = await fetch(presignData.uploadUrl, {
+              method: 'PUT',
+              headers: { 'Content-Type': blob.type || 'image/webp' },
+              body: blob
+            });
+
+            if (uploadResponse.ok) {
+              publicUrl = presignData.publicUrl;
+            }
+          }
+        } catch (r2Err) {
+          console.warn('R2 Presign indisponível, aplicando fallback de upload:', r2Err);
+        }
+      }
+
+      // 3. Fallback 2: Upload para Supabase Storage se o R2 falhou
       if (!publicUrl) {
         try {
           const { data: storageData, error: storageErr } = await supabase.storage
@@ -448,13 +489,13 @@ export default function AdminProducts() {
         }
       }
 
-      // 3. Fallback 2: Converte a imagem comprimida em Data URL segura
+      // 4. Último fallback: Data URL (evitar sempre que possível — avisa o usuário)
       if (!publicUrl) {
-        const reader = new FileReader();
-        publicUrl = await new Promise<string>((resolve) => {
-          reader.onloadend = () => resolve(reader.result as string);
-          reader.readAsDataURL(blob);
-        });
+        publicUrl = blobBase64;
+        console.warn('[Upload] Todos os uploads externos falharam; usando fallback base64.');
+        alert(
+          '⚠️ Aviso: não foi possível enviar a foto para o servidor de imagens (R2). A foto será salva temporariamente junto ao cadastro, mas recomendamos verificar a configuração do R2 no servidor.'
+        );
       }
 
       setSelectedProduct(prev => prev ? { ...prev, image_url: publicUrl } : null);
