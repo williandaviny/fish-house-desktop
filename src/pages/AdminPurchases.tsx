@@ -886,7 +886,10 @@ export default function AdminPurchases() {
           });
         if (itemErr) throw itemErr;
 
-        // Upsert stock balance at local_destino
+        // Upsert stock balance at local_destino (priorizando estoque local quando Loja no Desktop)
+        const destLoc = locations.find(l => l.id === item.local_destino_id);
+        const isLoja = destLoc?.tipo === 'loja' || (!locations.some(l => l.tipo === 'loja') && locations[0]?.id === item.local_destino_id);
+
         const { data: existing } = await supabase
           .from('saldos_estoque')
           .select('id, saldo_atual')
@@ -894,25 +897,26 @@ export default function AdminPurchases() {
           .eq('local_estoque_id', item.local_destino_id)
           .maybeSingle();
 
-        const currentStock = existing ? Number(existing.saldo_atual) : 0;
-        const newStock = currentStock + item.quantidade;
-        if (existing) {
-          const { error: stockErr } = await supabase
-            .from('saldos_estoque')
-            .update({ saldo_atual: newStock })
-            .eq('id', existing.id);
-          if (stockErr) throw stockErr;
-        } else {
-          const { error: stockErr } = await supabase
-            .from('saldos_estoque')
-            .insert({
+        const localProd = isDesktop ? localDb.getProducts().find((p: any) => p.id === item.produto_id) : null;
+        const currentStock = isLoja && isDesktop && localProd && localProd.stock !== undefined && localProd.stock !== null
+          ? Number(localProd.stock)
+          : existing
+          ? Number(existing.saldo_atual)
+          : 0;
+        const newStock = Number((currentStock + item.quantidade).toFixed(3));
+
+        const { error: stockErr } = await supabase
+          .from('saldos_estoque')
+          .upsert(
+            {
               produto_id: item.produto_id,
               local_estoque_id: item.local_destino_id,
               saldo_atual: newStock,
               saldo_reservado: 0
-            });
-          if (stockErr) throw stockErr;
-        }
+            },
+            { onConflict: 'produto_id,local_estoque_id' }
+          );
+        if (stockErr) throw stockErr;
 
         // Log movement
         const { error: logErr } = await supabase
@@ -939,8 +943,6 @@ export default function AdminPurchases() {
           ? Number((((currentStock * currentCusto) + (item.quantidade * item.custo_unitario)) / newStock).toFixed(2))
           : item.custo_unitario;
 
-        const destLoc = locations.find(l => l.id === item.local_destino_id);
-        const isLoja = destLoc?.tipo === 'loja';
         if (isLoja) {
           await supabase.from('products').update({ stock: newStock, custo_medio: newCusto }).eq('id', item.produto_id);
         } else {
@@ -1260,7 +1262,10 @@ export default function AdminPurchases() {
           });
         if (itemErr) throw itemErr;
 
-        // Upsert stock balance at target destination
+        // Upsert stock balance at target destination (priorizando estoque local quando Loja no Desktop)
+        const destLoc = locations.find(l => l.id === xmlLocationId);
+        const isLoja = destLoc?.tipo === 'loja' || (!locations.some(l => l.tipo === 'loja') && locations[0]?.id === xmlLocationId);
+
         const { data: existing } = await supabase
           .from('saldos_estoque')
           .select('id, saldo_atual')
@@ -1268,25 +1273,26 @@ export default function AdminPurchases() {
           .eq('local_estoque_id', xmlLocationId)
           .maybeSingle();
 
-        const currentStock = existing ? Number(existing.saldo_atual) : 0;
-        const newStock = currentStock + item.qCom;
-        if (existing) {
-          const { error: stockErr } = await supabase
-            .from('saldos_estoque')
-            .update({ saldo_atual: newStock })
-            .eq('id', existing.id);
-          if (stockErr) throw stockErr;
-        } else {
-          const { error: stockErr } = await supabase
-            .from('saldos_estoque')
-            .insert({
+        const localProd = isDesktop ? localDb.getProducts().find((p: any) => p.id === prodId) : null;
+        const currentStock = isLoja && isDesktop && localProd && localProd.stock !== undefined && localProd.stock !== null
+          ? Number(localProd.stock)
+          : existing
+          ? Number(existing.saldo_atual)
+          : 0;
+        const newStock = Number((currentStock + item.qCom).toFixed(3));
+
+        const { error: stockErr } = await supabase
+          .from('saldos_estoque')
+          .upsert(
+            {
               produto_id: prodId,
               local_estoque_id: xmlLocationId,
               saldo_atual: newStock,
               saldo_reservado: 0
-            });
-          if (stockErr) throw stockErr;
-        }
+            },
+            { onConflict: 'produto_id,local_estoque_id' }
+          );
+        if (stockErr) throw stockErr;
 
         // Log movement
         const { error: logErr } = await supabase
@@ -1313,8 +1319,6 @@ export default function AdminPurchases() {
           ? Number((((currentStock * currentCusto) + (item.qCom * item.vUnCom)) / newStock).toFixed(2))
           : item.vUnCom;
 
-        const destLoc = locations.find(l => l.id === xmlLocationId);
-        const isLoja = destLoc?.tipo === 'loja';
         if (isLoja) {
           await supabase.from('products').update({ stock: newStock, custo_medio: newCusto }).eq('id', prodId);
         } else {

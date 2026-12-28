@@ -115,13 +115,23 @@ class SyncEngine {
 
       console.log('[SyncEngine] Baixando catálogo inicial da nuvem (primeira instalação)...');
 
-      const { data: prods, error: prodErr } = await supabase
-        .from('products')
-        .select('*')
-        .order('name');
+      const PAGE_SIZE = 1000;
+      let from = 0;
+      const prods: any[] = [];
+      while (true) {
+        const { data: chunk, error: prodErr } = await supabase
+          .from('products')
+          .select('*')
+          .order('name')
+          .range(from, from + PAGE_SIZE - 1);
+        if (prodErr) throw prodErr;
+        if (!chunk || chunk.length === 0) break;
+        prods.push(...chunk);
+        if (chunk.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+      }
 
-      if (prodErr) throw prodErr;
-      const activeOnly = (prods || []).filter((p: any) => p.is_deleted !== true);
+      const activeOnly = prods.filter((p: any) => p.is_deleted !== true);
       localDb.setProducts(activeOnly);
 
       const { data: taras } = await supabase.from('taras_balanca').select('*').order('ordem');
@@ -363,6 +373,30 @@ class SyncEngine {
             }
           }
         }
+      }
+
+      // 3. Espelha o estoque local em saldos_estoque (local Loja) para evitar divergência com o módulo Estoque
+      try {
+        const defaultLojaId = await this.getDefaultLojaId();
+        if (defaultLojaId) {
+          for (let i = 0; i < localProducts.length; i += CHUNK_SIZE) {
+            const slice = localProducts.slice(i, i + CHUNK_SIZE);
+            const saldoBatch = slice.map(p => ({
+              produto_id: p.id,
+              local_estoque_id: defaultLojaId,
+              saldo_atual: Number(p.stock) || 0,
+              saldo_reservado: 0
+            }));
+            const { error: saldoErr } = await supabase
+              .from('saldos_estoque')
+              .upsert(saldoBatch, { onConflict: 'produto_id,local_estoque_id' });
+            if (saldoErr) {
+              console.warn(`[SyncEngine] Aviso ao espelhar saldos_estoque (lote ${i}-${i + slice.length}):`, saldoErr.message);
+            }
+          }
+        }
+      } catch (saldoSyncErr) {
+        console.warn('[SyncEngine] Aviso ao espelhar saldos_estoque no backup:', saldoSyncErr);
       }
 
       const now = new Date().toISOString();

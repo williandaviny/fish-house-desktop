@@ -821,23 +821,59 @@ export default function PDV() {
         .select('produto_id, quantidade, preco_unitario, local_saida_id')
         .eq('venda_id', saleToCancel.id);
 
-      // 2. Devolve estoque em saldos_estoque e registra movimentacao
+      // 2. Devolve estoque em saldos_estoque, products e localDb e registra movimentacao
       if (items && items.length > 0) {
         for (const item of items) {
-          // Devolve para saldos_estoque
-          const { data: saldoAtual } = await supabase
-            .from('saldos_estoque')
-            .select('saldo_atual')
-            .eq('produto_id', item.produto_id)
-            .eq('local_estoque_id', item.local_saida_id)
-            .maybeSingle();
+          const targetLocId = item.local_saida_id || activeLocation?.id || null;
+          const isLoja = !activeLocation || !item.local_saida_id || item.local_saida_id === activeLocation.id;
+          const localProd = isDesktop
+            ? localDb.getProducts().find((p: any) => p.id === item.produto_id)
+            : products.find(p => p.id === item.produto_id);
 
-          if (saldoAtual) {
+          // Busca saldo atual em saldos_estoque
+          const { data: saldoAtual } = targetLocId
+            ? await supabase
+                .from('saldos_estoque')
+                .select('saldo_atual')
+                .eq('produto_id', item.produto_id)
+                .eq('local_estoque_id', targetLocId)
+                .maybeSingle()
+            : { data: null };
+
+          const baseStock = isLoja && localProd && localProd.stock !== undefined && localProd.stock !== null
+            ? Number(localProd.stock)
+            : saldoAtual
+            ? Number(saldoAtual.saldo_atual)
+            : 0;
+          const restoredStock = Number((baseStock + Number(item.quantidade)).toFixed(3));
+
+          if (targetLocId) {
             await supabase
               .from('saldos_estoque')
-              .update({ saldo_atual: Number(saldoAtual.saldo_atual) + Number(item.quantidade) })
-              .eq('produto_id', item.produto_id)
-              .eq('local_estoque_id', item.local_saida_id);
+              .upsert(
+                {
+                  produto_id: item.produto_id,
+                  local_estoque_id: targetLocId,
+                  saldo_atual: restoredStock,
+                  saldo_reservado: 0
+                },
+                { onConflict: 'produto_id,local_estoque_id' }
+              );
+          }
+
+          if (isLoja) {
+            const { error: prodRestoreErr } = await supabase
+              .from('products')
+              .update({ stock: restoredStock })
+              .eq('id', item.produto_id);
+            if (prodRestoreErr) {
+              console.warn('[PDV] Aviso ao restaurar estoque em products:', prodRestoreErr.message);
+            }
+            if (isDesktop) {
+              localDb.updateProduct(item.produto_id, { stock: restoredStock });
+            } else {
+              setProducts(prev => prev.map(p => (p.id === item.produto_id ? { ...p, stock: restoredStock } : p)));
+            }
           }
 
           // Registra movimentação de entrada por estorno
@@ -845,7 +881,7 @@ export default function PDV() {
           await supabase.from('movimentacoes_estoque').insert([{
             produto_id: item.produto_id,
             origem_local_id: null,
-            destino_local_id: item.local_saida_id,
+            destino_local_id: targetLocId,
             tipo_movimentacao: 'entrada_ajuste',
             quantidade: item.quantidade,
             custo_unitario: item.preco_unitario,

@@ -2889,6 +2889,10 @@ export default function AdminSettings() {
                       <button
                         type="button"
                         onClick={async () => {
+                          const ok = window.confirm(
+                            '⚠️ ATENÇÃO: Baixar o catálogo da nuvem vai SUBSTITUIR todos os dados locais deste computador (produtos e estoques) pelo que está salvo no Supabase.\n\nUse esta opção apenas em nova instalação ou restauração. Deseja continuar?'
+                          );
+                          if (!ok) return;
                           const res = await syncEngine.downloadInitialCatalog(true);
                           if (res.success) {
                             alert(`Catálogo atualizado com sucesso! ${res.count} produtos salvos localmente.`);
@@ -2904,11 +2908,11 @@ export default function AdminSettings() {
                       <button
                         type="button"
                         onClick={async () => {
-                          const res = await syncEngine.syncAll();
+                          const res = await syncEngine.pushFullCatalogBackupToCloud();
                           if (res.success) {
-                            alert(`Sincronização concluída! ${res.syncedCount} operações enviadas para a nuvem.`);
+                            alert(`Backup concluído! ${res.count} produtos e saldos da Loja enviados para a nuvem.`);
                           } else {
-                            alert(`Erro ao sincronizar: ${res.error}`);
+                            alert(`Erro ao enviar backup: ${res.error}`);
                           }
                         }}
                         className="px-4 py-2.5 bg-gold-500 hover:bg-gold-600 text-ink-950 font-black rounded-xl text-xs flex items-center gap-2 transition-all cursor-pointer"

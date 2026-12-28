@@ -26,6 +26,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { getOptimizedImageUrl } from '../utils/image';
 import { useScale } from '../services/scale/useScale';
 import { localDb } from '../services/local/localDb';
+import { syncEngine } from '../services/local/syncEngine';
+import { isDesktop } from '../utils/isDesktop';
 import { getWhatsAppSettings, sendStockAdjustmentPin } from '../utils/whatsapp';
 import { sendStockAdjustmentPinByEmail } from '../services/email/emailService';
 
@@ -134,6 +136,18 @@ export default function AdminInventory() {
 
   useEffect(() => {
     fetchInitialData();
+
+    const handleProductsUpdated = () => {
+      if (isDesktop) {
+        const local = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
+        setProducts(local);
+        const cats = Array.from(new Set(local.map((p: any) => p.category))).filter(Boolean) as string[];
+        setCategories(cats);
+      }
+    };
+
+    window.addEventListener('fishhouse:products-updated', handleProductsUpdated);
+    return () => window.removeEventListener('fishhouse:products-updated', handleProductsUpdated);
   }, []);
 
   useEffect(() => {
@@ -273,20 +287,41 @@ export default function AdminInventory() {
   const fetchInitialData = async () => {
     setLoading(true);
     try {
-      // 1. Fetch products (ignoring deleted products)
-      const { data: prods, error: prodErr } = await supabase
-        .from('products')
-        .select('id, name, category, unit, image_url, price, plu_codigo, barcode, is_available, is_deleted, stock')
-        .order('name');
-      
-      if (prodErr) throw prodErr;
-      const activeProds = (prods || []).filter((p: any) => p.is_deleted !== true);
+      // 1. Carregar produtos respeitando Local-First no Desktop (nunca sobrescrever localDb!)
+      let activeProds: any[] = [];
+      if (isDesktop) {
+        activeProds = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
+        if (activeProds.length === 0) {
+          const res = await syncEngine.downloadInitialCatalog(false);
+          if (res.success) {
+            activeProds = localDb.getProducts().filter((p: any) => p.is_deleted !== true);
+          }
+        }
+      } else {
+        // Versão Web: pagina em blocos de 1000 para nunca truncar o catálogo
+        const PAGE_SIZE = 1000;
+        let from = 0;
+        const allRows: any[] = [];
+        while (true) {
+          const { data: chunk, error: prodErr } = await supabase
+            .from('products')
+            .select('id, name, category, unit, image_url, price, plu_codigo, barcode, codigo_interno, is_available, is_deleted, stock')
+            .order('name')
+            .range(from, from + PAGE_SIZE - 1);
+          if (prodErr) throw prodErr;
+          if (!chunk || chunk.length === 0) break;
+          allRows.push(...chunk);
+          if (chunk.length < PAGE_SIZE) break;
+          from += PAGE_SIZE;
+        }
+        activeProds = allRows.filter((p: any) => p.is_deleted !== true);
+      }
+
       setProducts(activeProds);
-      localDb.setProducts(activeProds);
 
       // Extract unique categories
       if (activeProds) {
-        const cats = Array.from(new Set(activeProds.map(p => p.category))).filter(Boolean);
+        const cats = Array.from(new Set(activeProds.map(p => p.category))).filter(Boolean) as string[];
         setCategories(cats);
       }
 
@@ -327,12 +362,22 @@ export default function AdminInventory() {
   };
 
   const fetchBalances = async () => {
-    const { data, error } = await supabase
-      .from('saldos_estoque')
-      .select('id, produto_id, local_estoque_id, saldo_atual, saldo_reservado, saldo_disponivel');
-    if (error) throw error;
+    const PAGE_SIZE = 1000;
+    let from = 0;
+    const allBalances: any[] = [];
+    while (true) {
+      const { data, error } = await supabase
+        .from('saldos_estoque')
+        .select('id, produto_id, local_estoque_id, saldo_atual, saldo_reservado, saldo_disponivel')
+        .range(from, from + PAGE_SIZE - 1);
+      if (error) throw error;
+      if (!data || data.length === 0) break;
+      allBalances.push(...data);
+      if (data.length < PAGE_SIZE) break;
+      from += PAGE_SIZE;
+    }
     setStockBalances(
-      (data || []).map(b => ({
+      allBalances.map(b => ({
         id: b.id,
         produto_id: b.produto_id,
         local_estoque_id: b.local_estoque_id,
@@ -367,9 +412,21 @@ export default function AdminInventory() {
     setMovements(data as any[] || []);
   };
 
+  const isLojaLocation = (locationId: string) => {
+    const loc = locations.find(l => l.id === locationId);
+    return loc?.tipo === 'loja' || (!locations.some(l => l.tipo === 'loja') && locations[0]?.id === locationId);
+  };
+
   // Helper to get stock of a product at a specific location
   const getStock = (productId: string, locationId: string) => {
     const balance = stockBalances.find(b => b.produto_id === productId && b.local_estoque_id === locationId);
+    if (isLojaLocation(locationId)) {
+      const prod = products.find(p => p.id === productId);
+      if (isDesktop && prod && prod.stock !== undefined && prod.stock !== null) {
+        return Number(prod.stock);
+      }
+      return balance ? balance.saldo_atual : Number(prod?.stock ?? 0);
+    }
     return balance ? balance.saldo_atual : 0;
   };
 
@@ -446,49 +503,59 @@ export default function AdminInventory() {
 
       // Perform updates sequentially
       for (const item of transferItems) {
-        // 1. Deduct from origin
-        const origBal = stockBalances.find(b => b.produto_id === item.product_id && b.local_estoque_id === transferOrigin);
-        const newOrigStock = (origBal ? origBal.saldo_atual : 0) - item.quantity;
-        if (origBal) {
-          const { error } = await supabase
-            .from('saldos_estoque')
-            .update({ saldo_atual: newOrigStock })
-            .eq('id', origBal.id);
-          if (error) throw error;
-        } else {
-          const { error } = await supabase
-            .from('saldos_estoque')
-            .insert({ produto_id: item.product_id, local_estoque_id: transferOrigin, saldo_atual: -item.quantity, saldo_reservado: 0 });
-          if (error) throw error;
-        }
+        // 1. Deduct from origin (usando getStock como base para nunca partir de 0 falso)
+        const currentOrigStock = getStock(item.product_id, transferOrigin);
+        const newOrigStock = Number((currentOrigStock - item.quantity).toFixed(3));
+        const { error: origErr } = await supabase
+          .from('saldos_estoque')
+          .upsert(
+            {
+              produto_id: item.product_id,
+              local_estoque_id: transferOrigin,
+              saldo_atual: newOrigStock,
+              saldo_reservado: 0
+            },
+            { onConflict: 'produto_id,local_estoque_id' }
+          );
+        if (origErr) throw origErr;
 
         // 2. Add to destination
-        const destBal = stockBalances.find(b => b.produto_id === item.product_id && b.local_estoque_id === transferDest);
-        const newDestStock = (destBal ? destBal.saldo_atual : 0) + item.quantity;
-        if (destBal) {
-          const { error } = await supabase
-            .from('saldos_estoque')
-            .update({ saldo_atual: newDestStock })
-            .eq('id', destBal.id);
-          if (error) throw error;
-        } else {
-          const { error } = await supabase
-            .from('saldos_estoque')
-            .insert({ produto_id: item.product_id, local_estoque_id: transferDest, saldo_atual: item.quantity, saldo_reservado: 0 });
-          if (error) throw error;
-        }
+        const currentDestStock = getStock(item.product_id, transferDest);
+        const newDestStock = Number((currentDestStock + item.quantity).toFixed(3));
+        const { error: destErr } = await supabase
+          .from('saldos_estoque')
+          .upsert(
+            {
+              produto_id: item.product_id,
+              local_estoque_id: transferDest,
+              saldo_atual: newDestStock,
+              saldo_reservado: 0
+            },
+            { onConflict: 'produto_id,local_estoque_id' }
+          );
+        if (destErr) throw destErr;
 
         // 3. Sincroniza diretamente na tabela products e no localDb se envolver local tipo Loja
-        const origLoc = locations.find(l => l.id === transferOrigin);
-        if (origLoc?.tipo === 'loja' || (!locations.some(l => l.tipo === 'loja') && locations[0]?.id === transferOrigin)) {
-          await supabase.from('products').update({ stock: newOrigStock }).eq('id', item.product_id);
-          localDb.updateProduct(item.product_id, { stock: newOrigStock });
+        if (isLojaLocation(transferOrigin)) {
+          if (isDesktop) {
+            localDb.updateProduct(item.product_id, { stock: newOrigStock });
+          }
+          const { error: prodOrigErr } = await supabase
+            .from('products')
+            .update({ stock: newOrigStock })
+            .eq('id', item.product_id);
+          if (prodOrigErr) throw prodOrigErr;
         }
 
-        const destLoc = locations.find(l => l.id === transferDest);
-        if (destLoc?.tipo === 'loja') {
-          await supabase.from('products').update({ stock: newDestStock }).eq('id', item.product_id);
-          localDb.updateProduct(item.product_id, { stock: newDestStock });
+        if (isLojaLocation(transferDest)) {
+          if (isDesktop) {
+            localDb.updateProduct(item.product_id, { stock: newDestStock });
+          }
+          const { error: prodDestErr } = await supabase
+            .from('products')
+            .update({ stock: newDestStock })
+            .eq('id', item.product_id);
+          if (prodDestErr) throw prodDestErr;
         }
 
         // 4. Log movement
@@ -649,38 +716,44 @@ export default function AdminInventory() {
       (authorizedByPin ? ` ${authTag}` : '');
 
     setIsSubmittingAdjust(true);
+    const actualChange = adjustMode === 'add' ? qtyNum : -qtyNum;
+    const isLoja = isLojaLocation(adjustLocation);
+    const currentStock = getStock(adjustProduct, adjustLocation);
+    const newStock = Math.max(0, Number((currentStock + actualChange).toFixed(3)));
+
+    // Desktop Local-First: grava imediatamente no banco local quando for Loja
+    if (isDesktop && isLoja) {
+      localDb.updateProduct(adjustProduct, { stock: newStock });
+      setProducts(prev => prev.map(p => (p.id === adjustProduct ? { ...p, stock: newStock } : p)));
+    }
+
     try {
       const { data: { user } } = await supabase.auth.getUser();
-      const actualChange = adjustMode === 'add' ? qtyNum : -qtyNum;
 
-      // 1. Get existing balance
-      const existing = stockBalances.find(b => b.produto_id === adjustProduct && b.local_estoque_id === adjustLocation);
-      const newStock = Math.max(0, Number(((existing ? existing.saldo_atual : 0) + actualChange).toFixed(3)));
-
-      if (existing) {
-        const { error } = await supabase
-          .from('saldos_estoque')
-          .update({ saldo_atual: newStock })
-          .eq('id', existing.id);
-        if (error) throw error;
-      } else {
-        const { error } = await supabase
-          .from('saldos_estoque')
-          .insert({
+      // 1. Atualiza/cria saldo em saldos_estoque via upsert seguro
+      const { error: balErr } = await supabase
+        .from('saldos_estoque')
+        .upsert(
+          {
             produto_id: adjustProduct,
             local_estoque_id: adjustLocation,
             saldo_atual: newStock,
             saldo_reservado: 0
-          });
-        if (error) throw error;
-      }
+          },
+          { onConflict: 'produto_id,local_estoque_id' }
+        );
+      if (balErr) throw balErr;
 
-      // Sincroniza diretamente na tabela products e no localDb se o local for Loja
-      const loc = locations.find(l => l.id === adjustLocation);
-      const isLoja = loc?.tipo === 'loja' || (!locations.some(l => l.tipo === 'loja') && locations[0]?.id === adjustLocation);
+      // Sincroniza diretamente na tabela products (checando erro!) se o local for Loja
       if (isLoja) {
-        await supabase.from('products').update({ stock: newStock }).eq('id', adjustProduct);
-        localDb.updateProduct(adjustProduct, { stock: newStock });
+        const { error: prodUpdErr } = await supabase
+          .from('products')
+          .update({ stock: newStock })
+          .eq('id', adjustProduct);
+        if (prodUpdErr) throw prodUpdErr;
+        if (!isDesktop) {
+          setProducts(prev => prev.map(p => (p.id === adjustProduct ? { ...p, stock: newStock } : p)));
+        }
       }
 
       // 2. Log movement
@@ -710,11 +783,27 @@ export default function AdminInventory() {
     } catch (err: any) {
       console.warn('[AdminInventory] Conexão instável, salvando ajuste na fila local offline:', err);
       try {
-        const actualChange = adjustMode === 'add' ? qtyNum : -qtyNum;
-        const existing = stockBalances.find(b => b.produto_id === adjustProduct && b.local_estoque_id === adjustLocation);
-        const newStock = Math.max(0, Number(((existing ? existing.saldo_atual : 0) + actualChange).toFixed(3)));
-        
-        localDb.updateProduct(adjustProduct, { stock: newStock });
+        if (isLoja) {
+          localDb.updateProduct(adjustProduct, { stock: newStock });
+          setProducts(prev => prev.map(p => (p.id === adjustProduct ? { ...p, stock: newStock } : p)));
+        }
+        setStockBalances(prev => {
+          const idx = prev.findIndex(b => b.produto_id === adjustProduct && b.local_estoque_id === adjustLocation);
+          if (idx >= 0) {
+            return prev.map((b, i) => (i === idx ? { ...b, saldo_atual: newStock, saldo_disponivel: newStock } : b));
+          }
+          return [
+            ...prev,
+            {
+              id: `local_${Date.now()}`,
+              produto_id: adjustProduct,
+              local_estoque_id: adjustLocation,
+              saldo_atual: newStock,
+              saldo_reservado: 0,
+              saldo_disponivel: newStock
+            }
+          ];
+        });
         localDb.enqueueSync({
           id: `adj_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
           type: 'stock_movement',
