@@ -80,6 +80,10 @@ class SyncEngine {
   private async upsertProductResilient(rawProduct: Record<string, any>): Promise<boolean> {
     const sanitized = sanitizeProductPayload(rawProduct, { includeId: true });
     if (!sanitized.id || !sanitized.name) return false;
+    // Proteção: não sobrescrever fotos já salvas no Supabase quando o cache local removeu base64 pesado
+    if (!sanitized.image_url) {
+      delete sanitized.image_url;
+    }
 
     const { error } = await supabase
       .from('products')
@@ -353,7 +357,14 @@ class SyncEngine {
 
       for (let i = 0; i < localProducts.length; i += CHUNK_SIZE) {
         const slice = localProducts.slice(i, i + CHUNK_SIZE);
-        const sanitizedBatch = slice.map(p => sanitizeProductPayload(p, { includeId: true }));
+        const sanitizedBatch = slice.map(p => {
+          const s = sanitizeProductPayload(p, { includeId: true });
+          // Proteção: não apagar foto base64 existente no Supabase
+          if (!s.image_url) {
+            delete s.image_url;
+          }
+          return s;
+        });
 
         const { error: batchErr } = await supabase
           .from('products')
@@ -470,7 +481,7 @@ class SyncEngine {
     if (this.bridgeChannel) {
       try {
         supabase.removeChannel(this.bridgeChannel);
-      } catch {}
+      } catch { }
       this.bridgeChannel = null;
     }
   }
@@ -506,7 +517,7 @@ class SyncEngine {
         if (timer) clearTimeout(timer);
         try {
           supabase.removeChannel(channel);
-        } catch {}
+        } catch { }
         resolve(result);
       };
 
@@ -553,8 +564,28 @@ class SyncEngine {
   public startBackgroundSync(intervalMs = 1800000) {
     if (this.timer) clearInterval(this.timer);
 
-    // Somente baixa na primeira instalação (banco local vazio)
-    this.downloadInitialCatalog(false);
+    // Migração única v1.6.10: recupera produtos que não couberam nos 5MB do localStorage antes da compactação
+    const quotaFixKey = 'fishhouse_quota_fix_v1610';
+    let needsQuotaRecovery = false;
+    try {
+      needsQuotaRecovery = !localStorage.getItem(quotaFixKey);
+    } catch {}
+
+    if (needsQuotaRecovery && navigator.onLine) {
+      this.syncAll()
+        .then(() => this.downloadInitialCatalog(true))
+        .then(res => {
+          if (res.success) {
+            try {
+              localStorage.setItem(quotaFixKey, '1');
+            } catch {}
+          }
+        })
+        .catch(() => {});
+    } else {
+      // Somente baixa na primeira instalação (banco local vazio)
+      this.downloadInitialCatalog(false);
+    }
 
     this.timer = setInterval(() => {
       if (navigator.onLine) {

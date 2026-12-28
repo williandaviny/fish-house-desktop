@@ -37,11 +37,25 @@ function getItem<T>(key: string, fallback: T): T {
   }
 }
 
-function setItem<T>(key: string, value: T): void {
+function stripHeavyBase64FromProduct(product: any): any {
+  if (!product || typeof product !== 'object') return product;
+  const img = product.image_url;
+  if (typeof img === 'string' && img.startsWith('data:') && img.length > 2048) {
+    const { image_url, ...rest } = product;
+    return rest;
+  }
+  return product;
+}
+
+let memoryProductsCache: any[] | null = null;
+
+function setItem<T>(key: string, value: T): boolean {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    return true;
   } catch (e) {
-    console.error(`[LocalDB] Erro ao salvar ${key}:`, e);
+    console.error(`[LocalDB] Erro ao salvar ${key} (possível limite de 5MB do localStorage):`, e);
+    return false;
   }
 }
 
@@ -54,11 +68,33 @@ function emitProductsUpdated(): void {
 export const localDb = {
   // --- PRODUTOS ---
   getProducts(): any[] {
-    return getItem<any[]>(STORAGE_KEYS.PRODUCTS, []);
+    if (memoryProductsCache && memoryProductsCache.length > 0) {
+      return memoryProductsCache;
+    }
+    const stored = getItem<any[]>(STORAGE_KEYS.PRODUCTS, []);
+    // Se havia base64 pesado salvo anteriormente, compacta na leitura para liberar espaço
+    const hasHeavy = stored.some(p => typeof p?.image_url === 'string' && p.image_url.startsWith('data:') && p.image_url.length > 2048);
+    if (hasHeavy) {
+      const compact = stored.map(stripHeavyBase64FromProduct);
+      memoryProductsCache = compact;
+      setItem(STORAGE_KEYS.PRODUCTS, compact);
+      return compact;
+    }
+    memoryProductsCache = stored;
+    return stored;
   },
 
   setProducts(products: any[]): void {
-    setItem(STORAGE_KEYS.PRODUCTS, products);
+    // Nunca salva fotos base64 gigantes no localStorage (limite ~5MB)
+    const compact = (products || []).map(stripHeavyBase64FromProduct);
+    memoryProductsCache = compact;
+    const saved = setItem(STORAGE_KEYS.PRODUCTS, compact);
+    if (!saved) {
+      // Última tentativa: remove eventuais fotos pesadas de outros caches e regrava
+      try {
+        setItem(STORAGE_KEYS.PRODUCTS, compact.map(({ image_url, ...rest }) => rest));
+      } catch {}
+    }
     emitProductsUpdated();
   },
 
