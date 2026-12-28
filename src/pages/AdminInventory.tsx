@@ -748,7 +748,11 @@ export default function AdminInventory() {
     const normalize = (str: string) => 
       str ? str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() : '';
     const cleanSearch = normalize(searchTerm);
-    const matchesSearch = !cleanSearch || normalize(p.name).includes(cleanSearch);
+    const matchesSearch = !cleanSearch ||
+      normalize(p.name).includes(cleanSearch) ||
+      (p.barcode && p.barcode.includes(cleanSearch)) ||
+      (p.plu_codigo && p.plu_codigo.includes(cleanSearch)) ||
+      (p.codigo_interno && normalize(p.codigo_interno).includes(cleanSearch));
     const matchesCategory = selectedCategory === 'all' || p.category === selectedCategory;
     return matchesSearch && matchesCategory;
   });
@@ -766,7 +770,7 @@ export default function AdminInventory() {
         </div>
 
         {/* Tab Buttons */}
-        <div className="flex bg-white/5 p-1 rounded-xl border border-white/5 self-start md:self-center">
+        <div className="flex bg-white/5 p-1 rounded-xl border border-white/5 self-start md:self-center overflow-x-auto max-w-full">
           {[
             { id: 'overview', label: 'Saldos por Local', icon: Warehouse },
             { id: 'transfer', label: 'Transferência', icon: ArrowLeftRight },
@@ -776,13 +780,13 @@ export default function AdminInventory() {
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id as any)}
-              className={`px-4 py-2 font-bold rounded-lg text-xs md:text-sm transition-all flex items-center gap-2 ${
+              className={`px-4 py-2 font-bold rounded-lg text-xs md:text-sm transition-all flex items-center gap-2 whitespace-nowrap shrink-0 ${
                 activeTab === tab.id 
                 ? 'bg-gold-500 text-ink-950 shadow-lg shadow-gold-500/10' 
                 : 'text-gray-400 hover:text-white'
               }`}
             >
-              <tab.icon className="w-4 h-4" /> {tab.label}
+              <tab.icon className="w-4 h-4 shrink-0" /> {tab.label}
             </button>
           ))}
         </div>
@@ -824,21 +828,31 @@ export default function AdminInventory() {
             <div className="space-y-6">
               
               {/* Filters */}
-              <div className="flex flex-col md:flex-row gap-4 bg-ink-900 border border-white/10 p-4 rounded-3xl">
-                <div className="relative flex-1">
-                  <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500 w-5 h-5" />
+              <div className="flex flex-col gap-3 bg-ink-900 border border-white/10 p-4 rounded-3xl">
+                <div className="relative w-full">
+                  <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500 w-5 h-5 pointer-events-none" />
                   <input
                     type="text"
-                    placeholder="Pesquisar produto..."
+                    placeholder="Pesquisar produto por nome, código de barras ou PLU..."
                     value={searchTerm}
                     onChange={e => setSearchTerm(e.target.value)}
-                    className="w-full bg-ink-950 border border-white/5 rounded-2xl pl-12 pr-4 py-3 text-sm focus:outline-none focus:border-gold-500"
+                    className="w-full bg-ink-950 border border-white/10 rounded-2xl pl-12 pr-10 py-3.5 text-sm text-white placeholder:text-gray-500 focus:outline-none focus:border-gold-500 transition-colors"
                   />
+                  {searchTerm && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchTerm('')}
+                      title="Limpar busca"
+                      className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-gray-500 hover:text-white rounded-lg hover:bg-white/10 transition-colors"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
-                <div className="flex gap-2 overflow-x-auto pb-1">
+                <div className="flex flex-wrap gap-2">
                   <button
                     onClick={() => setSelectedCategory('all')}
-                    className={`px-4 py-2 rounded-xl text-xs font-bold border whitespace-nowrap ${
+                    className={`px-4 py-2 rounded-xl text-xs font-bold border whitespace-nowrap transition-colors ${
                       selectedCategory === 'all'
                       ? 'bg-gold-500/10 border-gold-500 text-gold-500'
                       : 'bg-white/5 border-white/5 text-gray-400 hover:text-white'
@@ -850,7 +864,7 @@ export default function AdminInventory() {
                     <button
                       key={cat}
                       onClick={() => setSelectedCategory(cat)}
-                      className={`px-4 py-2 rounded-xl text-xs font-bold border whitespace-nowrap ${
+                      className={`px-4 py-2 rounded-xl text-xs font-bold border whitespace-nowrap transition-colors ${
                         selectedCategory === cat
                         ? 'bg-gold-500/10 border-gold-500 text-gold-500'
                         : 'bg-white/5 border-white/5 text-gray-400 hover:text-white'
