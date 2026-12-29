@@ -1336,7 +1336,12 @@ export default function AdminProducts() {
                     <th className="px-6 py-4 text-xs font-bold text-gray-400 uppercase">Cat.</th>
                     <th className="px-6 py-4 text-center text-xs font-bold text-gray-400 uppercase">Preço Varejo</th>
                     <th className="px-6 py-4 text-center text-xs font-bold text-gray-400 uppercase">Preço Atacado</th>
-                    <th className="px-6 py-4 text-center text-xs font-bold text-gray-400 uppercase">Estoque</th>
+                    <th
+                      className="px-6 py-4 text-center text-xs font-bold text-gray-400 uppercase"
+                      title="Saldo disponível na Loja Fish House. Para ver Indústria/Câmara Fria, acesse Gestão de Estoque."
+                    >
+                      Estoque <span className="text-[10px] text-gray-500 font-medium normal-case">(Loja)</span>
+                    </th>
                     <th className="px-6 py-4 text-right text-xs font-bold text-gray-400 uppercase">Ações</th>
                   </tr>
                 </thead>

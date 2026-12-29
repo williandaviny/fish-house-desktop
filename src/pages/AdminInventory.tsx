@@ -850,7 +850,7 @@ export default function AdminInventory() {
     <div className="p-4 md:p-8 space-y-8 min-h-screen bg-ink-950 text-white">
       
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-display font-bold text-white flex items-center gap-3">
             <Warehouse className="text-gold-500 w-8 h-8" /> Gestão de Estoque
@@ -859,7 +859,7 @@ export default function AdminInventory() {
         </div>
 
         {/* Tab Buttons */}
-        <div className="flex bg-white/5 p-1 rounded-xl border border-white/5 self-start md:self-center overflow-x-auto max-w-full">
+        <div className="flex flex-wrap bg-white/5 p-1 rounded-xl border border-white/5 self-start xl:self-center gap-1">
           {[
             { id: 'overview', label: 'Saldos por Local', icon: Warehouse },
             { id: 'transfer', label: 'Transferência', icon: ArrowLeftRight },
@@ -869,7 +869,7 @@ export default function AdminInventory() {
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id as any)}
-              className={`px-4 py-2 font-bold rounded-lg text-xs md:text-sm transition-all flex items-center gap-2 whitespace-nowrap shrink-0 ${
+              className={`px-3.5 py-2 font-bold rounded-lg text-xs md:text-sm transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 activeTab === tab.id 
                 ? 'bg-gold-500 text-ink-950 shadow-lg shadow-gold-500/10' 
                 : 'text-gray-400 hover:text-white'
@@ -1017,7 +1017,7 @@ export default function AdminInventory() {
                               </td>
                               <td className="py-4 px-6 text-gray-400 font-bold uppercase text-xs">{p.unit}</td>
                               <td className="py-4 px-6">
-                                <span className="px-2.5 py-1 bg-white/5 border border-white/5 text-gray-400 rounded-full text-[10px] font-bold">
+                                <span className="inline-flex items-center px-2.5 py-1 bg-white/5 border border-white/5 text-gray-400 rounded-full text-[10px] font-bold whitespace-nowrap">
                                   {p.category}
                                 </span>
                               </td>
