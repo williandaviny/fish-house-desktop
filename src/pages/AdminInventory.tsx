@@ -697,7 +697,7 @@ export default function AdminInventory() {
       return;
     }
 
-    const unlockedUntil = Date.now() + 15 * 60 * 1000;
+    const unlockedUntil = Date.now() + 5 * 60 * 1000;
     try {
       sessionStorage.setItem('fishhouse_stock_pin_unlocked_until', String(unlockedUntil));
     } catch (_) {}
