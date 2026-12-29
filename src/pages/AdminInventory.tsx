@@ -635,7 +635,7 @@ export default function AdminInventory() {
       }
 
       setGeneratedPin(newPin);
-      setPinExpiresAt(Date.now() + 5 * 60 * 1000);
+      setPinExpiresAt(Date.now() + 10 * 60 * 1000);
       setEnteredPin('');
       setIsPinModalOpen(true);
       return true;
@@ -689,7 +689,7 @@ export default function AdminInventory() {
       return;
     }
     if (Date.now() > pinExpiresAt) {
-      setPinError('Este PIN expirou (limite de 5 minutos). Clique em "Reenviar PIN".');
+      setPinError('Este PIN expirou (limite de 10 minutos). Clique em "Reenviar PIN".');
       return;
     }
     if (enteredPin.trim() !== generatedPin) {

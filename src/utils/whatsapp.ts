@@ -356,7 +356,7 @@ export async function sendStockAdjustmentPin(params: {
       `*Justificativa:* ${params.reason}\n` +
       (params.operatorEmail ? `*Solicitante:* ${params.operatorEmail}\n` : '') +
       `\n🔑 *PIN DE SEGURANÇA:* *${params.pin}*\n` +
-      `_(Válido por 5 minutos)_`;
+      `_(Válido por 10 minutos)_`;
 
     const ok = await sendEvoMessage(
       settings.whatsapp_evo_instance,
